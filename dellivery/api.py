@@ -1,0 +1,374 @@
+import hashlib
+import hmac
+import json
+from contextlib import asynccontextmanager, contextmanager
+from typing import Annotated, Literal
+
+from fastapi import Depends, FastAPI, Header, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, PlainTextResponse
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from redis.exceptions import RedisError
+from sqlalchemy import select, text
+
+from .config import Settings
+from .db import Control, Conversation, WriteIntent
+from .integrations import UpstreamError
+from .metrics import live_metrics
+from .service import Service, ServiceError, phone, summary
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class StartEval(Input):
+    awb: str = Field(min_length=1, max_length=100)
+    tms_api_key: SecretStr = Field(min_length=1, max_length=512)
+
+
+class MessageInput(Input):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class LiveInput(Input):
+    awb: str = Field(min_length=1, max_length=100)
+    destination: str = Field(min_length=8, max_length=30)
+    opted_in: Literal[True]
+    approval_reference: str = Field(min_length=1, max_length=128)
+    language: Literal["en", "hinglish", "hi", "ta"] | None = None
+
+
+class SandboxInput(Input):
+    awb: str = Field(min_length=1, max_length=100)
+
+
+class GateInput(Input):
+    enabled: bool
+
+
+class OutcomeInput(Input):
+    outcome: Literal["delivered", "reattempt_delivered", "delivery_failed"]
+    rescued: bool
+    evidence_reference: str = Field(min_length=1, max_length=128)
+
+
+class CostInput(Input):
+    paise: int = Field(ge=0, le=100_000_000_000)
+
+
+class RequestBoundary:
+    def __init__(self, app, service):
+        self.app = app
+        self.service = service
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        async def secure_send(message):
+            if message["type"] == "http.response.start":
+                message["headers"].extend([
+                    (b"cache-control", b"no-store"),
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"no-referrer"),
+                ])
+            await send(message)
+        client = scope.get("client")
+        peer = client[0] if client else "unknown"
+        path = scope["path"]
+        family = path.split("/")[2] if path.startswith("/api/") and len(path.split("/")) > 2 else "other"
+        budget = self.service.budget
+        token = self.service.settings.ops_token
+        emergency_control = path == "/api/ops/messaging" and scope["method"] == "PUT" and bool(token) and any(
+            name == b"authorization" and hmac.compare_digest(value, f"Bearer {token}".encode())
+            for name, value in scope["headers"]
+        )
+        if path != "/health" and not emergency_control:
+            if budget.redis:
+                try:
+                    from starlette.concurrency import run_in_threadpool
+                    def count():
+                        digest = self.service.store.digest(peer)
+                        window = self.service.clock() // 60
+                        pipeline = budget.redis.pipeline()
+                        key = f"dellivery:api:{family}:{digest}:{window}"
+                        pipeline.incr(key)
+                        pipeline.expire(key, 61)
+                        return pipeline.execute()[0]
+                    available = await run_in_threadpool(count) <= (600 if family == "whatsapp" else 120)
+                except RedisError:
+                    available = False
+            else:
+                available = budget.acquire(f"api:{family}:{peer}", True)
+            if not available:
+                await JSONResponse({"detail": "request_budget"}, 429)(scope, receive, secure_send)
+                return
+        if scope["method"] in {"POST", "PUT", "PATCH"}:
+            chunks = bytearray()
+            maximum = 64_000
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return
+                chunks.extend(message.get("body", b""))
+                if len(chunks) > maximum:
+                    await JSONResponse({"detail": "request_too_large"}, 413)(scope, receive, secure_send)
+                    return
+                if not message.get("more_body"):
+                    break
+            sent = False
+            original_receive = receive
+            async def replay():
+                nonlocal sent
+                if sent:
+                    return await original_receive()
+                sent = True
+                return {"type": "http.request", "body": bytes(chunks), "more_body": False}
+            receive = replay
+        await self.app(scope, receive, secure_send)
+
+
+@contextmanager
+def serialize_eval(service, cid):
+    with service.store.lock:
+        if service.store.engine.dialect.name != "postgresql":
+            yield
+            return
+        lock_id = int(service.store.digest(cid)[:16], 16) - 2**63
+        with service.store.engine.connect() as connection:
+            connection.execute(text("SELECT pg_advisory_lock(:id)"), {"id": lock_id})
+            try:
+                yield
+            finally:
+                connection.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": lock_id})
+
+
+def create_app(settings=None, service=None):
+    config = settings or Settings()
+    config.validate()
+    service = service or Service(config)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        service.store.initialize()
+        yield
+
+    app = FastAPI(
+        title="Dellivery", lifespan=lifespan,
+        docs_url=None, redoc_url=None, openapi_url=None,
+    )
+    app.add_middleware(RequestBoundary, service=service)
+
+    @app.exception_handler(ServiceError)
+    def service_error(_request, exc):
+        return JSONResponse({"detail": exc.code}, exc.status)
+
+    @app.exception_handler(UpstreamError)
+    def upstream_error(_request, exc):
+        return JSONResponse({"detail": exc.code}, 404 if exc.code == "ndr_not_found" else 503)
+
+    @app.exception_handler(RequestValidationError)
+    def validation_error(_request, _exc):
+        return JSONResponse({"detail": "invalid_request"}, 422)
+
+    def check_token(expected, supplied):
+        if not expected or not supplied or not hmac.compare_digest(supplied.encode(), f"Bearer {expected}".encode()):
+            raise ServiceError(401, "unauthorized")
+
+    def ops(authorization: Annotated[str | None, Header()] = None):
+        check_token(config.ops_token, authorization)
+
+    def evaluator(authorization: Annotated[str | None, Header()] = None):
+        if config.eval_token:
+            check_token(config.eval_token, authorization)
+
+    @app.get("/health")
+    def health():
+        with service.store.session() as session:
+            session.execute(text("SELECT 1"))
+        return {"status": "ok"}
+
+    if config.eval_mode:
+        @app.post("/api/eval/conversations", dependencies=[Depends(evaluator)])
+        def eval_start(body: StartEval):
+            key = body.tms_api_key.get_secret_value()
+            event = service.tms("eval", key).find_ndr(body.awb)
+            cid = service.start(event, "eval", service.store.digest(key), key=key)
+            return {"conversation_id": cid, "messages": service.replies(cid)}
+
+        @app.post("/api/eval/conversations/{id}/messages", dependencies=[Depends(evaluator)])
+        def eval_message(id: str, body: MessageInput):
+            cid = id
+            with serialize_eval(service, cid):
+                replies = service.inbound(cid, body.text, "eval")
+                replies.extend(service.execute_writes(cid))
+                return {"messages": service.replies(cid, replies)}
+
+    @app.get("/api/ops/metrics", dependencies=[Depends(ops)])
+    def metrics():
+        with service.store.session() as session:
+            return live_metrics(session)
+
+    @app.get("/api/ops/messaging", dependencies=[Depends(ops)])
+    def messaging():
+        with service.store.session() as session:
+            return {**session.get(Control, "live_messaging").value, "configured": config.live_configured}
+
+    @app.put("/api/ops/messaging", dependencies=[Depends(ops)])
+    def change_gate(body: GateInput):
+        return service.toggle(body.enabled)
+
+    @app.put("/api/ops/pilot-cost", dependencies=[Depends(ops)])
+    def record_cost(body: CostInput):
+        service.set_cost(body.paise)
+        return {"recorded": True}
+
+    @app.get("/api/ops/conversations", dependencies=[Depends(ops)])
+    def queue(
+        brand: str | None = None, reason: str | None = None, status: str | None = None,
+        language: str | None = None, channel: Literal["live", "sandbox"] | None = None,
+        takeover: bool | None = None, write_status: Literal["pending", "failed", "uncertain", "applied", "reconciled"] | None = None,
+        minimum_age_minutes: int | None = Query(default=None, ge=0),
+        resolved: bool | None = None, limit: int = Query(default=50, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+    ):
+        query = select(Conversation).where(Conversation.channel != "eval")
+        for column, value in (
+            (Conversation.brand, brand), (Conversation.reason, reason), (Conversation.state, status),
+            (Conversation.language, language), (Conversation.channel, channel), (Conversation.takeover, takeover),
+        ):
+            if value is not None:
+                query = query.where(column == value)
+        if write_status is not None:
+            query = query.where(Conversation.id.in_(select(WriteIntent.conversation_id).where(WriteIntent.status == write_status)))
+        if minimum_age_minutes is not None:
+            query = query.where(Conversation.attempted_at <= service.clock() - 60 * minimum_age_minutes)
+        if resolved is not None:
+            query = query.where(Conversation.resolved_at.is_not(None) if resolved else Conversation.resolved_at.is_(None))
+        with service.store.session() as session:
+            return [summary(row) for row in session.scalars(
+                query.order_by(Conversation.created_at.desc(), Conversation.id.desc()).offset(offset).limit(limit)
+            )]
+
+    @app.get("/api/ops/conversations/{cid}", dependencies=[Depends(ops)])
+    def detail(cid: str):
+        return service.detail(cid)
+
+    @app.post("/api/ops/conversations/{cid}/take", dependencies=[Depends(ops)])
+    def take(cid: str):
+        service.operator(cid, "take")
+        return service.detail(cid)
+
+    @app.post("/api/ops/conversations/{cid}/release", dependencies=[Depends(ops)])
+    def release(cid: str):
+        service.operator(cid, "release")
+        return service.detail(cid)
+
+    @app.post("/api/ops/conversations/{cid}/message", dependencies=[Depends(ops)])
+    def operator_message(cid: str, body: MessageInput):
+        service.operator(cid, "message", body.text)
+        return service.detail(cid)
+
+    @app.put("/api/ops/conversations/{cid}/outcome", dependencies=[Depends(ops)])
+    def record_outcome(cid: str, body: OutcomeInput):
+        service.shipment_outcome(cid, body.outcome, body.rescued, body.evidence_reference)
+        return {"recorded": True}
+
+    @app.post("/api/ops/live", dependencies=[Depends(ops)])
+    def approve_live(body: LiveInput):
+        if not config.live_configured:
+            raise ServiceError(409, "live_unconfigured")
+        event = service.tms("live").find_ndr(body.awb)
+        shipment = service.tms("live").shipment(body.awb)
+        snapshot = shipment.get("shipment", shipment)
+        if str(snapshot.get("status", "")).lower() not in {"ndr", "ndr_open", "open", "pending_ndr"} or snapshot.get("opted_out") is not False:
+            raise ServiceError(409, "shipment_not_eligible")
+        destination = phone(body.destination)
+        customer = event.get("customer")
+        if isinstance(customer, dict) and customer.get("phone") and phone(customer["phone"]) != destination:
+            raise ServiceError(409, "destination_mismatch")
+        cid = service.start(event, "live", "pilot", destination=destination, approved=True,
+                            language=body.language, approval_reference=body.approval_reference)
+        return {"conversation_id": cid}
+
+    if config.sandbox_enabled:
+        @app.post("/api/ops/sandbox", dependencies=[Depends(ops)])
+        def start_sandbox(body: SandboxInput):
+            return {"conversation_id": service.start(service.tms("sandbox").find_ndr(body.awb), "sandbox", "sandbox")}
+
+        @app.post("/api/ops/sandbox/{cid}/messages", dependencies=[Depends(ops)])
+        def sandbox_message(cid: str, body: MessageInput):
+            replies = service.inbound(cid, body.text, "sandbox")
+            replies.extend(service.execute_writes(cid))
+            return {"messages": service.replies(cid, replies)}
+
+        @app.post("/api/tms/webhook")
+        async def tms_webhook(request: Request):
+            secret = request.headers.get("x-dellivery-webhook-secret", "")
+            if not config.tms_webhook_secret or not hmac.compare_digest(secret.encode(), config.tms_webhook_secret.encode()):
+                raise ServiceError(401, "unauthorized")
+            try:
+                data = await request.json()
+            except ValueError:
+                raise ServiceError(400, "invalid_json") from None
+            if not isinstance(data, dict) or data.get("event", data.get("type")) != "ndr.created":
+                return {"accepted": False}
+            from starlette.concurrency import run_in_threadpool
+            cid = await run_in_threadpool(service.start, data.get("data", {}), "sandbox", "sandbox")
+            return {"accepted": True, "conversation_id": cid}
+
+    def verify_live_sender():
+        if not config.live_configured:
+            raise ServiceError(404, "not_found")
+
+    @app.get("/api/whatsapp/webhook")
+    def verify_whatsapp(
+        mode: str = Query(alias="hub.mode"),
+        token: str = Query(alias="hub.verify_token"),
+        challenge: str = Query(alias="hub.challenge", max_length=200),
+    ):
+        verify_live_sender()
+        if mode != "subscribe" or not hmac.compare_digest(token.encode(), config.whatsapp_verify_token.encode()):
+            raise ServiceError(401, "unauthorized")
+        return PlainTextResponse(challenge)
+
+    @app.post("/api/whatsapp/webhook")
+    async def whatsapp_webhook(request: Request):
+        verify_live_sender()
+        raw = await request.body()
+        signed = "sha256=" + hmac.new(config.whatsapp_app_secret.encode(), raw, hashlib.sha256).hexdigest()
+        supplied = request.headers.get("x-hub-signature-256", "")
+        if not hmac.compare_digest(signed.encode(), supplied.encode()):
+            raise ServiceError(401, "unauthorized")
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise ServiceError(400, "invalid_json") from None
+        from starlette.concurrency import run_in_threadpool
+        await run_in_threadpool(process_whatsapp, service, data)
+        return {"accepted": True}
+
+    return app
+
+
+def process_whatsapp(service, data):
+    try:
+        for entry in data.get("entry", []):
+            for change in entry.get("changes", []):
+                value = change["value"]
+                if str(value.get("metadata", {}).get("phone_number_id")) != service.settings.whatsapp_phone_id:
+                    continue
+                for item in value.get("messages", []):
+                    if item.get("type") != "text":
+                        continue
+                    body = item["text"]["body"]
+                    if not isinstance(body, str):
+                        continue
+                    if 0 < len(item["id"]) <= 255:
+                        service.live_inbound(item["from"], item["id"], body[:2000])
+                for item in value.get("statuses", []):
+                    service.receipt(item["id"], item["status"], int(item["timestamp"]))
+    except (TypeError, ValueError, KeyError, AttributeError):
+        raise ServiceError(400, "invalid_provider_event") from None
