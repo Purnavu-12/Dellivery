@@ -1,18 +1,20 @@
 import hashlib
 import hmac
 import json
+import re
 from contextlib import asynccontextmanager, contextmanager
 from typing import Annotated, Literal
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from redis.exceptions import RedisError
-from sqlalchemy import select, text
+from sqlalchemy import func, or_, select, text
 
 from .config import Settings
-from .db import Control, Conversation, WriteIntent
+from .db import Control, Conversation, Event, WriteIntent
 from .integrations import UpstreamError
 from .metrics import live_metrics
 from .service import Service, ServiceError, phone, summary
@@ -29,6 +31,14 @@ class StartEval(Input):
 
 class MessageInput(Input):
     text: str = Field(min_length=1, max_length=2000)
+
+
+class OperatorMessage(MessageInput):
+    request_id: UUID | None = None
+
+
+class CustomerMessage(MessageInput):
+    request_id: UUID
 
 
 class LiveInput(Input):
@@ -214,7 +224,37 @@ def create_app(settings=None, service=None):
     @app.get("/api/ops/messaging", dependencies=[Depends(ops)])
     def messaging():
         with service.store.session() as session:
-            return {**session.get(Control, "live_messaging").value, "configured": config.live_configured}
+            return {**session.get(Control, "live_messaging").value, "configured": config.live_configured,
+                    "sandbox_enabled": config.sandbox_enabled}
+
+    @app.get("/api/ops/integrations", dependencies=[Depends(ops)])
+    def integrations():
+        with service.store.session() as session:
+            last_web = session.scalar(select(func.max(Event.at)).where(Event.kind == "chat_link_created"))
+            last_ingest = session.scalar(select(func.max(Event.at)).join(
+                Conversation, Event.conversation_id == Conversation.id,
+            ).where(Event.kind == "ndr_ingested", Conversation.channel == "sandbox"))
+            last_receipt = session.scalar(select(func.max(Event.at)).where(Event.kind == "provider_receipt"))
+            return {
+                "web": {"enabled": config.sandbox_enabled, "last_activity": last_web},
+                "tms": {
+                    "configured": config.sandbox_enabled and bool(config.sandbox_key),
+                    "intake": "Polling" if config.poll_sandbox else "Webhook" if config.tms_webhook_secret else "Manual",
+                    "last_activity": last_ingest,
+                },
+                "whatsapp": {
+                    "configured": config.live_configured,
+                    "enabled": session.get(Control, "live_messaging").value["enabled"],
+                    "last_activity": last_receipt,
+                },
+            }
+
+    @app.post("/api/ops/integrations/tms/check", dependencies=[Depends(ops)])
+    def check_sandbox():
+        if not (config.sandbox_enabled and config.sandbox_key):
+            raise ServiceError(409, "sandbox_unconfigured")
+        service.tms("sandbox").page()
+        return {"verified_at": service.clock()}
 
     @app.put("/api/ops/messaging", dependencies=[Depends(ops)])
     def change_gate(body: GateInput):
@@ -231,6 +271,7 @@ def create_app(settings=None, service=None):
         language: str | None = None, channel: Literal["live", "sandbox"] | None = None,
         takeover: bool | None = None, write_status: Literal["pending", "failed", "uncertain", "applied", "reconciled"] | None = None,
         minimum_age_minutes: int | None = Query(default=None, ge=0),
+        search: str | None = Query(default=None, max_length=100),
         resolved: bool | None = None, limit: int = Query(default=50, ge=1, le=100),
         offset: int = Query(default=0, ge=0),
     ):
@@ -247,6 +288,11 @@ def create_app(settings=None, service=None):
             query = query.where(Conversation.attempted_at <= service.clock() - 60 * minimum_age_minutes)
         if resolved is not None:
             query = query.where(Conversation.resolved_at.is_not(None) if resolved else Conversation.resolved_at.is_(None))
+        if search and search.strip():
+            query = query.where(or_(
+                Conversation.awb.icontains(search.strip(), autoescape=True),
+                Conversation.brand.icontains(search.strip(), autoescape=True),
+            ))
         with service.store.session() as session:
             return [summary(row) for row in session.scalars(
                 query.order_by(Conversation.created_at.desc(), Conversation.id.desc()).offset(offset).limit(limit)
@@ -267,8 +313,8 @@ def create_app(settings=None, service=None):
         return service.detail(cid)
 
     @app.post("/api/ops/conversations/{cid}/message", dependencies=[Depends(ops)])
-    def operator_message(cid: str, body: MessageInput):
-        service.operator(cid, "message", body.text)
+    def operator_message(cid: str, body: OperatorMessage):
+        service.operator(cid, "message", body.text, str(body.request_id) if body.request_id else None)
         return service.detail(cid)
 
     @app.put("/api/ops/conversations/{cid}/outcome", dependencies=[Depends(ops)])
@@ -294,6 +340,29 @@ def create_app(settings=None, service=None):
         return {"conversation_id": cid}
 
     if config.sandbox_enabled:
+        def chat_token(authorization: Annotated[str | None, Header()] = None):
+            if not authorization or not re.fullmatch(r"Bearer [A-Za-z0-9_-]{43}", authorization):
+                raise ServiceError(404, "chat_link_unavailable")
+            return authorization[7:]
+
+        @app.post("/api/ops/conversations/{cid}/chat-link", dependencies=[Depends(ops)])
+        def create_chat_link(cid: str):
+            return service.change_chat_link(cid)
+
+        @app.delete("/api/ops/conversations/{cid}/chat-link", dependencies=[Depends(ops)])
+        def revoke_chat_link(cid: str):
+            return service.change_chat_link(cid, revoke=True)
+
+        @app.get("/api/chat")
+        def get_customer_chat(token: Annotated[str, Depends(chat_token)]):
+            return service.customer_chat(token)
+
+        @app.post("/api/chat/messages")
+        def send_customer_message(body: CustomerMessage, token: Annotated[str, Depends(chat_token)]):
+            if not body.text.strip():
+                raise ServiceError(400, "empty_message")
+            return service.customer_chat(token, body.text.strip(), str(body.request_id))
+
         @app.post("/api/ops/sandbox", dependencies=[Depends(ops)])
         def start_sandbox(body: SandboxInput):
             return {"conversation_id": service.start(service.tms("sandbox").find_ndr(body.awb), "sandbox", "sandbox")}

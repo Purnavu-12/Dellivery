@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime
+from uuid import uuid4
 
 import httpx
 from cryptography.fernet import Fernet
@@ -83,6 +84,85 @@ def test_eval_confirmation_persists_then_reconciles_lost_write():
     with service.store.session() as session:
         assert session.get(WriteIntent, keys[0]).status == "reconciled"
         assert session.get(Conversation, cid).state == "RESOLVED"
+
+
+def test_customer_link_is_scoped_and_retries_do_not_repeat_messages_or_writes():
+    writes = []
+    now = [START]
+
+    def transport(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [EVENT], "next_page": None})
+        writes.append(request.headers["Idempotency-Key"])
+        return httpx.Response(200, json={"ok": True})
+
+    config = settings(sandbox_enabled=True, sandbox_key="test-sandbox")
+    service = service_for(config, httpx.MockTransport(transport), lambda: now[0])
+    with TestClient(create_app(config, service)) as api:
+        ops = {"Authorization": "Bearer test-operator"}
+        cid = api.post("/api/ops/sandbox", headers=ops, json={"awb": EVENT["awb"]}).json()["conversation_id"]
+        second = service.start({**EVENT, "awb": "TEST0002", "ndr_id": "NDR0002"}, "sandbox", "sandbox")
+        route = f"/api/ops/conversations/{cid}"
+        assert api.post(f"{route}/chat-link").status_code == 401
+        live = service.start(EVENT, "live", "pilot", approved=True, destination="919000000001")
+        assert api.post(f"/api/ops/conversations/{live}/chat-link", headers=ops).status_code == 404
+
+        def issue(conversation_id):
+            token = api.post(f"/api/ops/conversations/{conversation_id}/chat-link", headers=ops).json()["token"]
+            return {"Authorization": f"Bearer {token}"}
+
+        first_link, other_link = issue(cid), issue(second)
+        assert api.get("/api/chat", headers=other_link).json()["awb"] == "TEST0002"
+        customer = issue(cid)
+        assert api.get("/api/chat", headers=first_link).status_code == 404
+        opened = api.get("/api/chat", headers=customer).json()
+        assert opened["awb"] == EVENT["awb"]
+        assert "timeline" not in opened and "owner" not in opened
+        assert api.get("/api/ops/conversations", headers=customer).status_code == 401
+
+        def send(text, headers=customer, key=None):
+            response = api.post("/api/chat/messages", headers=headers, json={"text": text, "request_id": key or str(uuid4())})
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        assert api.post(f"{route}/take", headers=ops).status_code == 200
+        assert send("Can you help?")["managed_by_operator"] is True
+        reply = {"text": "I can help with that.", "request_id": str(uuid4())}
+        for _ in range(2):
+            assert api.post(f"{route}/message", headers=ops, json=reply).status_code == 200
+        thread = api.get("/api/chat", headers=customer).json()["messages"]
+        assert [m["text"] for m in thread if m["role"] == "operator"] == [reply["text"]]
+        assert api.post(f"{route}/release", headers=ops).status_code == 200
+        assert send("tomorrow morning")["state"] == "AWAITING_CONFIRMATION"
+        decision = str(uuid4())
+        assert send("YES", key=decision)["state"] == "RESOLVED"
+        assert send("YES", key=decision)["state"] == "RESOLVED"
+        assert len(writes) == 1
+        assert api.get("/api/chat", headers=other_link).json()["state"] == "COLLECTING_DETAILS"
+        assert api.delete(f"{route}/chat-link", headers=ops).status_code == 200
+        assert api.get("/api/chat", headers=customer).status_code == 404
+        now[0] += 48 * 3600
+        assert api.get("/api/chat", headers=other_link).status_code == 404
+
+
+def test_customer_chat_offers_only_confirmed_approved_payment_link():
+    url = "https://payments.example.test/checkout/demo"
+
+    def transport(request):
+        if request.method == "POST":
+            return httpx.Response(200, json={"payment_link": url})
+        return httpx.Response(200, json={"data": [EVENT], "next_page": None})
+
+    config = settings(sandbox_enabled=True, sandbox_key="test-sandbox",
+                      prepaid_brands=frozenset({"synthetic"}), payment_hosts=frozenset({"payments.example.test"}))
+    service = service_for(config, httpx.MockTransport(transport))
+    cid = service.start({**EVENT, "reason_code": "COD_NOT_READY"}, "sandbox", "sandbox")
+    token = service.change_chat_link(cid)["token"]
+    assert service.customer_chat(token)["payment_url"] is None
+    assert service.customer_chat(token, "switch to prepaid", str(uuid4()))["payment_url"] is None
+    confirmed = service.customer_chat(token, "YES", str(uuid4()))
+    assert confirmed["payment_url"] == url
+    assert service.customer_chat(token, "STOP", str(uuid4()))["payment_url"] is None
 
 
 def test_opt_out_and_kill_switch_isolate_other_channels():

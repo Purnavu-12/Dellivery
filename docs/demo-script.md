@@ -1,8 +1,10 @@
 # Dellivery demo
 
-1. Start the stack and sign in. Show that live messaging is paused.
-2. In **Shipment intake**, open a sandbox NDR for a failed delivery. Open its conversation and send a supported local-language reply asking for a reattempt.
-3. Show the exact proposed date and slot in the console. Send an explicit confirmation. Check that the TMS result and write history appear in the timeline.
-4. Open another sandbox shipment and take over. Release it back to the workflow. Review the operator actions in the timeline.
-5. Show the live metrics and explain their denominators. Demonstrate the pause and STOP checks on a controlled WhatsApp recipient after live sender and TMS access are available.
-6. Run the offline evaluation. Review the aggregate breakdown and the failed cases without displaying raw customer data.
+1. Sign in to operations. In **Integrations**, show that Web Chat is enabled and run **Test connection** on TMS Sandbox. Live WhatsApp dispatch starts paused.
+2. Open a sandbox case from a polled NDR or enter its AWB in **Shipment intake**. Generate a **Customer link** from the shipment details and open it in a separate tab.
+3. As the customer, ask for a reattempt in a supported language. Confirm the proposed date and slot in the chat. Show the verified TMS write and its timeline entry in the inbox. A verified update confirms the reattempt was scheduled. Delivery is measured separately.
+4. Open a second sandbox case. Take it over in the inbox, write a direct reply, and observe it in the customer tab. Release takeover and review both operator actions in the timeline.
+5. Use **Stop messages** in the customer chat and show the opt-out in the operator timeline. Compare outreach, verified outcomes, and rescue metrics in **Pilot reporting**. A controlled WhatsApp send requires the registered sender, approvals, and live TMS access.
+6. Run the offline evaluation and review the aggregate breakdown without displaying raw customer data.
+
+If operations reports a wrong reschedule, open the shipment timeline and compare the proposed and confirmed slot with the actual TMS result. If the write is uncertain, reconcile it before authorizing a correction.

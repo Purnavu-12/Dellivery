@@ -1,11 +1,12 @@
 import re
 from datetime import datetime, timedelta
+from secrets import token_urlsafe
 
 import httpx
 from sqlalchemy import select
 
 from . import policy as p
-from .db import Control, Conversation, Event, Job, Message, Store, Suppression, WriteIntent, audit, timestamp
+from .db import ChatLink, Control, Conversation, Event, Job, Message, Store, Suppression, WriteIntent, audit, timestamp
 from .integrations import Budget, TMS, UpstreamError, WhatsApp, operation_key, payment_link
 
 
@@ -192,6 +193,49 @@ class Service:
             c = self.use_conversation(session, cid, channel)
             return self._inbound(session, c, text, provider_id)
 
+    def change_chat_link(self, cid, revoke=False):
+        with self.store.lock, self.store.session.begin() as session:
+            self.use_conversation(session, cid, "sandbox")
+            link = session.get(ChatLink, cid)
+            if revoke:
+                if link is not None:
+                    session.delete(link)
+                    audit(session, cid, "chat_link_revoked", self.clock(), actor=self.settings.ops_actor)
+                return {"revoked": True}
+            token = token_urlsafe(32)
+            expires_at = self.clock() + 48 * 3600
+            session.merge(ChatLink(conversation_id=cid, digest=self.store.digest(token), expires_at=expires_at))
+            audit(session, cid, "chat_link_created", self.clock(), actor=self.settings.ops_actor)
+            return {"token": token, "expires_at": expires_at}
+
+    def customer_chat(self, token, text=None, request_id=None):
+        digest = self.store.digest(token)
+        with self.store.lock, self.store.session.begin() as session:
+            link = session.scalar(select(ChatLink).filter_by(digest=digest))
+            if link is None:
+                raise ServiceError(404, "chat_link_unavailable")
+            c = self.use_conversation(session, link.conversation_id, "sandbox")
+            current = session.scalar(select(ChatLink).filter_by(digest=digest).execution_options(populate_existing=True))
+            if current is None or current.expires_at <= self.clock():
+                raise ServiceError(404, "chat_link_unavailable")
+            cid = c.id
+            if text is None:
+                prepaid = session.scalar(select(WriteIntent).where(
+                    WriteIntent.conversation_id == cid, WriteIntent.action == "prepaid",
+                    WriteIntent.status.in_(("applied", "reconciled")),
+                ).order_by(WriteIntent.created_at.desc()).limit(1)) if c.state == "RESOLVED" else None
+                return {
+                    "awb": c.awb, "brand": c.brand, "language": c.language, "state": c.state,
+                    "expires_at": current.expires_at, "messages": self.transcript(session, cid),
+                    "proposal": c.proposal,
+                    "payment_url": payment_link(prepaid.result or {}, self.settings.payment_hosts) if prepaid else None,
+                    "managed_by_operator": bool(c.owner and (c.lease_until or 0) > self.clock()),
+                }
+            provider_id = "web:" + self.store.digest(f"{cid}:{request_id}")
+            self._inbound(session, c, text, provider_id)
+        self.execute_writes(cid)
+        return self.customer_chat(token)
+
     def live_inbound(self, destination, provider_id, text):
         subject = self.store.digest(f"live:{phone(destination)}")
         with self.store.lock, self.store.session.begin() as session:
@@ -219,6 +263,7 @@ class Service:
             return []
         now = self.clock()
         session.add(Message(conversation_id=c.id, at=now, role="customer", text=text, provider_id=provider_id))
+        audit(session, c.id, "customer_message_received", now)
         if p.opt_out(text):
             self.stop(session, c)
             return []
@@ -503,7 +548,7 @@ class Service:
         now = self.clock()
         purpose = job.payload["purpose"]
         blocked = c.state == "OPTED_OUT" or session.get(Suppression, c.subject) is not None
-        expired = purpose == "reply" and (c.last_inbound_at is None or now - c.last_inbound_at >= 24 * 60 * 60)
+        expired = purpose == "reply" and self.reply_window_closed(c)
         stale = purpose == "reminder" and (c.responded_at is not None or c.state in p.TERMINAL | {"HANDED_TO_OPS"} or c.owner)
         if blocked or expired or stale:
             job.state = message.status = "cancelled"
@@ -544,12 +589,18 @@ class Service:
                 self.cancel_jobs(session, c)
                 self.handover(session, c, "delivery_failed")
 
-    def operator(self, cid, action, text=None):
+    def operator(self, cid, action, text=None, request_id=None):
         with self.store.lock, self.store.session.begin() as session:
             self.gate(session)
             c = self.use_conversation(session, cid)
             if c.channel == "eval":
                 raise ServiceError(404, "conversation_not_found")
+            request_key = self.store.digest(f"{cid}:{request_id}") if request_id else None
+            if action == "message" and request_key and session.scalar(select(Event.id).where(
+                Event.conversation_id == cid, Event.kind == "operator_message",
+                Event.data["request"].as_string() == request_key,
+            )):
+                return
             if c.state in p.TERMINAL or c.state == "EXECUTING_WRITE":
                 raise ServiceError(409, "conversation_unavailable")
             now = self.clock()
@@ -569,8 +620,14 @@ class Service:
             elif action == "message":
                 if not text or p.contains(p.normalize(text), p.UNSAFE):
                     raise ServiceError(400, "operator_message_rejected")
+                if c.channel == "live" and self.reply_window_closed(c):
+                    raise ServiceError(409, "reply_window_closed")
                 self.reply(session, c, text, role="operator")
-            audit(session, c.id, f"operator_{action}", now, actor=actor)
+            details = {"request": request_key} if request_key else {}
+            audit(session, c.id, f"operator_{action}", now, actor=actor, **details)
+
+    def reply_window_closed(self, c):
+        return c.last_inbound_at is None or self.clock() - c.last_inbound_at >= 24 * 3600
 
     def poll(self):
         if not self.settings.poll_sandbox:
@@ -629,20 +686,26 @@ class Service:
             control.value = {"paise": paise}
             audit(session, None, "pilot_cost_recorded", self.clock(), paise=paise, actor=self.settings.ops_actor)
 
+    def transcript(self, session, cid):
+        messages = session.scalars(select(Message).filter_by(conversation_id=cid).order_by(Message.id))
+        return [{"id": row.id, "at": row.at, "role": row.role, "text": row.text, "status": row.status} for row in messages]
+
     def detail(self, cid):
         with self.store.session() as session:
             c = session.get(Conversation, cid)
             if c is None or c.channel == "eval":
                 raise ServiceError(404, "conversation_not_found")
             events = session.scalars(select(Event).filter_by(conversation_id=cid).order_by(Event.id))
-            messages = session.scalars(select(Message).filter_by(conversation_id=cid).order_by(Message.id))
             writes = session.scalars(select(WriteIntent).filter_by(conversation_id=cid).order_by(WriteIntent.created_at))
+            link = session.get(ChatLink, cid) if c.channel == "sandbox" else None
             return {
                 **summary(c),
                 "attempted_at": c.attempted_at,
                 "proposal": c.proposal,
                 "destination": ("••••" + c.private["destination"][-4:]) if c.private.get("destination") else None,
-                "messages": [{"id": row.id, "at": row.at, "role": row.role, "text": row.text, "status": row.status} for row in messages],
+                "messages": self.transcript(session, cid),
+                "chat_link_expires_at": link.expires_at if link and link.expires_at > self.clock() else None,
+                "reply_window_closed": c.channel == "live" and self.reply_window_closed(c),
                 "timeline": [{"id": row.id, "at": row.at, "kind": row.kind, "data": row.data} for row in events],
                 "writes": [{"action": row.action, "status": row.status} for row in writes],
             }

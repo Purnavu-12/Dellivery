@@ -90,6 +90,13 @@ class Message(Base):
     status: Mapped[str] = mapped_column(String(20), default="recorded")
 
 
+class ChatLink(Base):
+    __tablename__ = "chat_links"
+    conversation_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    digest: Mapped[str] = mapped_column(String(64), unique=True)
+    expires_at: Mapped[int] = mapped_column(Integer)
+
+
 class Job(Base):
     __tablename__ = "jobs"
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)

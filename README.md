@@ -32,6 +32,6 @@ With `RUN_TMS_CONTRACT=true`, the contract test provisions an isolated synthetic
 
 ## Demonstrate and operate
 
-Set `SANDBOX_ENABLED=true` and supply a sandbox-tenant key and AWB to open a test shipment. Enable `EVAL_MODE` only in the isolated evaluator deployment. The operations console includes a browser chat for sandbox cases. [Demo script](docs/demo-script.md) · [Runbook](docs/runbook.md)
+Set `SANDBOX_ENABLED=true` and supply a sandbox-tenant key. Open an AWB in **Shipment intake**, then generate a **Customer link** from the inbox to open the shipment chat in a second tab. Operators can take over and reply directly from the inbox. **Integrations** shows the state of Web Chat, TMS Sandbox, and WhatsApp Business. Enable `EVAL_MODE` only in the isolated evaluator deployment. [Demo script](docs/demo-script.md) · [Runbook](docs/runbook.md)
 
 Live dispatch starts paused. Sender permissions, approved language templates, production TMS access, the operations-approved shipment list, opt-in evidence, and a controlled recipient smoke test are prerequisites for launch. Operator evidence records delivery outcomes. Carrier delivery updates do not yet populate the dashboard automatically.

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import "@fontsource-variable/inter";
 import "./styles.css";
 
 export const metadata: Metadata = {
