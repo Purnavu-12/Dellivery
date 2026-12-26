@@ -360,7 +360,7 @@ class Service:
             if value in p.NO:
                 c.draft = None
                 return p.opening(c.reason, c.language)
-        if p.contains(value, p.OFF_TOPIC):
+        if p.is_off_topic(value):
             if c.redirected:
                 return None
             c.redirected = True

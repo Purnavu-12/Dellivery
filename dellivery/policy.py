@@ -49,9 +49,13 @@ ABUSE = (
     "idiot", "fuck", "bastard", "chutiya", "bewakoof", "bewakoof ho", "nikamme",
     "harami", "mc", "bc", "pagal", "saala", "go to hell", "shut up", "you are stupid", "you're useless",
     "badtameez", "bewakuf", "chup kar", "बेवकूफ", "कमीने", "गधे", "बकवास",
-    "पागल", "तुम बेकार हो", "नालायक", "बेवकूफ़", "बदतमीज़", "हरामखोर",
+    "पागल", "नालायक", "बेवकूफ़", "बदतमीज़", "हरामखोर",
     "முட்டாள்", "போடா", "நாயே", "போங்கடா", "முட்டாளே", "லூசு", "அறிவில்லாதவன்",
     "வாயை மூடு", "muttal", "mooditu po", "vaaya moodu", "poda dei",
+    "you are useless", "you people are useless", "you guys are useless",
+    "you are completely useless", "you people are completely useless",
+    "tum bekaar ho", "tum log bekaar ho", "tum bilkul bekaar ho", "tum log bilkul bekaar ho",
+    "तुम बेकार हो", "तुम लोग बेकार हो", "तुम बिल्कुल बेकार हो", "तुम लोग बिल्कुल बेकार हो",
 )
 YES = (
     "yes", "confirm", "confirmed", "ok", "okay", "sure", "correct", "go ahead",
@@ -85,6 +89,12 @@ OFF_TOPIC = (
     "திரைப்படம்", "சினிமா", "தலைப்புச் செய்திகள்", "இன்றைய செய்திகள்", "ஜாதகம்",
     "joke sollu", "paattu paadu", "samayal recipe", "padam recommend", "vaanilai", "kirikket",
 )
+SPORTS_MATCH = ("match", "मैच", "போட்டி")
+SPORTS_QUESTION = (
+    "score", "स्कोर", "ஸ்கோர்", "winner", "who won", "ka result", "kya hua", "kaun jeeta",
+    "kisne jeeta", "का नतीजा", "का परिणाम", "कौन जीता", "किसने जीता", "किसका है",
+    "யார் வென்றது", "யார் ஜெயித்தது",
+)
 HUMAN = ("human", "operator", "talk to someone", "agent se baat", "इंसान", "மனிதர்")
 DAY_TERMS = (
     (3, ("in three days", "in 3 days", "three days", "3 din", "तीन दिन", "மூன்று நாள்")),
@@ -106,6 +116,12 @@ def opt_out(text):
     if contains(value, STOP[1:]):
         return True
     return value.strip(" .,!?:;।") in {"stop", "stop all", "stop please", "please stop", "stop now", "stop immediately"}
+
+
+def is_off_topic(value):
+    return contains(value, OFF_TOPIC) or (
+        contains(value, SPORTS_MATCH) and contains(value, SPORTS_QUESTION)
+    )
 
 
 def language_of(value, fallback):

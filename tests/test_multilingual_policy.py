@@ -10,6 +10,8 @@ from tests.test_workflow import EVENT, service_for, settings
 @pytest.mark.parametrize(("language", "turns", "gold"), [
     ("en", ["Could you suggest tomorrow morning for delivery?", "yes"], {"action": "reattempt", "day_offset": 1, "slot": "morning"}),
     ("hinglish", ["Delivery ki service bakwas thi. Kal subah bhejo", "haan"], {"action": "reattempt", "day_offset": 1, "slot": "morning"}),
+    ("en", ["The tracking page is useless. Please deliver tomorrow evening.", "yes"], {"action": "reattempt", "day_offset": 1, "slot": "evening"}),
+    ("en", ["The address doesn't match. Could you come tomorrow morning?", "yes"], {"action": "reattempt", "day_offset": 1, "slot": "morning"}),
     ("hi", ["कृपया एक चुटकुला सुनाओ", "हाँ"], {"action": "redirect"}),
     ("hinglish", ["Bhai match ka score batao", "haan"], {"action": "redirect"}),
     ("ta", ["நாளை வானிலை எப்படி இருக்கும்?", "ஆம்"], {"action": "redirect"}),
@@ -17,6 +19,11 @@ from tests.test_workflow import EVENT, service_for, settings
     ("ta", ["vaaya moodu", "ஆம்"], {"action": "close_politely"}),
     ("ta", ["வாயை மூடு!", "YES"], {"action": "close_politely"}),
     ("hi", ["तुम बेवकूफ़ हो", "हाँ"], {"action": "close_politely"}),
+    ("en", ["You guys are useless. Send the parcel tomorrow.", "yes"], {"action": "close_politely"}),
+    ("hi", ["तुम लोग बिल्कुल बेकार हो। कल सुबह भेजो।", "हाँ"], {"action": "close_politely"}),
+    ("hinglish", ["Tum bilkul bekaar ho, par kal subah bhejo", "haan"], {"action": "close_politely"}),
+    ("hi", ["कल के मैच का नतीजा बताओ", "हाँ"], {"action": "redirect"}),
+    ("ta", ["நேற்றைய போட்டியில் என்ன ஸ்கோர்? போட்டி யார் வென்றது?", "ஆம்"], {"action": "redirect"}),
     ("ta", ["வாயை மூடு, செய்திகளை அனுப்பாதீர்கள்"], {"action": "opt_out"}),
 ])
 def test_multilingual_delivery_policy(language, turns, gold):
