@@ -1,5 +1,6 @@
 import os
 import json
+import re
 from dataclasses import dataclass, field
 
 
@@ -18,6 +19,9 @@ class Settings:
     encryption_key: str = os.getenv("FIELD_ENCRYPTION_KEY", "")
     ops_token: str = os.getenv("OPS_TOKEN", "")
     ops_actor: str = os.getenv("OPS_ACTOR", "pilot-ops")
+    ops_accounts: dict = field(default_factory=lambda: json.loads(os.getenv("OPS_ACCOUNTS") or "{}"))
+    pilot_cohort: str = os.getenv("PILOT_COHORT", "pilot")
+    pilot_brand: str = os.getenv("PILOT_BRAND", "").strip()
     eval_mode: bool = enabled("EVAL_MODE")
     eval_token: str = os.getenv("EVAL_TOKEN", "")
     sandbox_enabled: bool = enabled("SANDBOX_ENABLED")
@@ -50,9 +54,23 @@ class Settings:
             raise ValueError("FIELD_ENCRYPTION_KEY is required")
         if not 0 < self.reminder_minutes < self.handover_minutes:
             raise ValueError("Reminder must precede handover")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,17}", self.pilot_cohort):
+            raise ValueError("PILOT_COHORT must use 1–18 lowercase letters, numbers, underscores or hyphens")
+        if not isinstance(self.ops_accounts, dict) or any(
+            not isinstance(name, str) or not name.strip() or len(name) > 100 or not isinstance(account, dict)
+            or account.get("role") not in ("operator", "lead")
+            or not isinstance(account.get("token"), str) or len(account["token"]) < 24
+            or not account["token"].isascii() or not account["token"].isprintable() or " " in account["token"]
+            for name, account in self.ops_accounts.items()
+        ):
+            raise ValueError("OPS_ACCOUNTS requires named operators or leads with distinct strong tokens")
+        if self.ops_accounts:
+            tokens = {account["token"] for account in self.ops_accounts.values()}
+            if len(tokens) != len(self.ops_accounts) or not any(account["role"] == "lead" for account in self.ops_accounts.values()):
+                raise ValueError("OPS_ACCOUNTS requires unique tokens and at least one lead")
         if self.live_configured:
             required = (
-                self.redis_url, self.ops_token, self.live_key, self.whatsapp_version,
+                self.redis_url, self.ops_accounts or self.ops_token, self.live_key, self.whatsapp_version,
                 self.whatsapp_phone_id, self.whatsapp_token, self.whatsapp_app_secret,
                 self.whatsapp_verify_token, self.initial_template, self.reminder_template,
             )

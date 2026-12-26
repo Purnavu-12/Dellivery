@@ -171,7 +171,7 @@ export default function Home() {
     window.requestAnimationFrame(() => document.getElementById("thread-" + id)?.focus());
   }
   function toggleGate() {
-    if (!gate || gateBusy) return;
+    if (!gate || gateBusy || (!gate.enabled && gate.can_manage_live === false)) return;
     setGateBusy(true); setError(""); setNotice("");
     void api<{ enabled: boolean }>(access, "ops/messaging", "PUT", { enabled: !gate.enabled })
       .then(result => {
@@ -234,12 +234,14 @@ export default function Home() {
     integrations: "Manage your customer channels and transport system connections.",
   };
   const held = !!detail?.owner && (detail.lease_until ?? 0) > Date.now() / 1000;
+  const heldByOther = held && !!gate?.actor && detail?.owner !== gate.actor;
   const closed = !!detail && terminal.includes(detail.state);
   const final = closed || detail?.state === "EXECUTING_WRITE";
   const isLive = detail?.channel === "live";
   const draftKey = selected + (held ? ":operator" : ":customer");
   const blocked = final ? (detail?.state === "EXECUTING_WRITE" ? "A shipment update is in progress." : "This conversation is closed.")
-    : isLive && !gate?.enabled ? "Live messaging is paused."
+    : heldByOther ? "This conversation is assigned to " + detail?.owner + "."
+      : isLive && !gate?.enabled ? "Live messaging is paused."
       : isLive && detail?.reply_window_closed ? "The WhatsApp reply window has closed. A customer reply reopens it."
         : isLive && !held ? "Take over this conversation to send a reply."
           : !isLive && !held && gate?.sandbox_enabled === false ? "Web Chat is disabled." : undefined;
@@ -258,7 +260,7 @@ export default function Home() {
         <div className="workspace-name"><PackageIcon size={17} /><span>Dellivery Operations</span></div>
         <div className="gate">
           <Badge tone={gate?.enabled ? "green" : "amber"}><i className="status-dot" />{gate?.enabled ? "Live messaging on" : "Live messaging paused"}</Badge>
-          <button className="secondary gate-button" disabled={gateBusy || !gate || (!gate.enabled && !gate.configured)} onClick={toggleGate}>
+          <button className="secondary gate-button" disabled={gateBusy || !gate || (!gate.enabled && (!gate.configured || gate.can_manage_live === false))} onClick={toggleGate}>
             {gate?.enabled ? <PauseIcon size={15} /> : <PlayIcon size={15} />} {gate?.enabled ? "Pause all live sends" : "Enable live messaging"}
           </button>
         </div>
@@ -322,7 +324,7 @@ export default function Home() {
               <span className={"channel-icon " + (isLive ? "green" : "purple")}>{isLive ? <WhatsappLogoIcon size={24} weight="duotone" /> : <ChatCircleTextIcon size={24} weight="duotone" />}</span>
               <div><h2 ref={focusThread} tabIndex={-1}>{detail.awb}</h2><p>{isLive ? "WhatsApp" : "Web chat · Sandbox"}{detail.destination && " · " + detail.destination} · {languages[detail.language] ?? detail.language}</p></div>
               <div className="conversation-actions">
-                {!final && <button className={held ? "secondary" : "secondary takeover"} disabled={busy} onClick={() => act(held ? "release" : "take", selected, draftKey)}>
+                {!final && !heldByOther && <button className={held ? "secondary" : "secondary takeover"} disabled={busy} onClick={() => act(held ? "release" : "take", selected, draftKey)}>
                   <HandPalmIcon size={16} />{held ? "Release takeover" : "Take over"}</button>}
                 <button className="icon-button inspector-toggle" aria-label={showInspector ? "Hide shipment details" : "Show shipment details"} title="Shipment details" aria-expanded={showInspector} onClick={() => setShowInspector(!showInspector)}>
                   <SidebarSimpleIcon size={20} /></button>
@@ -353,7 +355,7 @@ export default function Home() {
       {tab === "intake" && <Intake access={access} gate={gate} busy={busy} run={run} open={id => {
         setTab("queue"); setFilters({}); setSearch(""); setOffset(0); moveToThread(id);
       }} />}
-      {tab === "reporting" && <Reporting access={access} metrics={metrics} busy={busy} run={run} refresh={refreshMetrics} />}
+      {tab === "reporting" && <Reporting access={access} metrics={metrics} busy={busy} canRecordCost={gate?.can_manage_live !== false} run={run} refresh={refreshMetrics} />}
       {tab === "integrations" && <Integrations access={access} data={connections} busy={busy} run={run} refresh={refreshConnections} openIntake={() => setTab("intake")} />}
     </main>
   </div>;

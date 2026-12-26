@@ -8,6 +8,7 @@ from sqlalchemy import and_, or_, select
 from . import policy as p
 from .db import ChatLink, Control, Conversation, Event, Job, Message, Store, Suppression, WriteIntent, audit, timestamp
 from .integrations import Budget, TMS, UpstreamError, WhatsApp, operation_key, payment_link
+from .metrics import pilot_cost_id
 
 
 OPT_OUT_RETRY_STATUSES = ("failed", "uncertain")
@@ -63,19 +64,26 @@ class Service:
     def tms_for(self, conversation):
         return self.tms(conversation.channel, conversation.private.get("tms_key"))
 
+    def live_shipment_eligible(self, awb):
+        shipment = self.tms("live").shipment(awb)
+        snapshot = shipment.get("shipment", shipment)
+        return (isinstance(snapshot, dict)
+                and str(snapshot.get("status", "")).lower() in {"ndr", "ndr_open", "open", "pending_ndr"}
+                and snapshot.get("opted_out") is False)
+
     def gate(self, session):
         return get_locked(session, Control, "live_messaging")
 
-    def toggle(self, enabled):
+    def toggle(self, enabled, *, actor=None):
         if enabled and not self.settings.live_configured:
             raise ServiceError(409, "live_unconfigured")
         with self.store.lock, self.store.session.begin() as session:
             gate = self.gate(session)
             gate.value = {"enabled": enabled}
-            audit(session, None, "live_messaging_changed", self.clock(), enabled=enabled, actor=self.settings.ops_actor)
+            audit(session, None, "live_messaging_changed", self.clock(), enabled=enabled, actor=actor or self.settings.ops_actor)
         return {"enabled": enabled}
 
-    def start(self, event, channel, tenant, *, key=None, destination=None, approved=False, language=None, approval_reference=None):
+    def start(self, event, channel, tenant, *, key=None, destination=None, approved=False, language=None, approval_reference=None, actor=None):
         now = self.clock()
         try:
             awb, ndr, reason = (event[field] for field in ("awb", "ndr_id", "reason_code"))
@@ -88,6 +96,9 @@ class Service:
         attempted = parse_time(event["attempted_at"]) if event.get("attempted_at") else now
         if channel == "live" and (not approved or not destination or not event.get("attempted_at")):
             raise ServiceError(400, "live_approval_required")
+        brand = str(event.get("brand", "")).strip()[:100]
+        if channel == "live" and self.settings.pilot_brand and brand.casefold() != self.settings.pilot_brand.casefold():
+            raise ServiceError(409, "brand_not_in_pilot")
         subject = self.store.digest(f"{channel}:{phone(destination)}" if destination else f"{channel}:{tenant}:{awb}")
         customer = event.get("customer") or {}
         preferred = language or (customer.get("language") if isinstance(customer, dict) else None) or event.get("language")
@@ -101,7 +112,10 @@ class Service:
             if channel == "live":
                 self.gate(session)
             get_locked(session, Control, "ingest")
-            prior = session.scalar(select(Conversation).filter_by(channel=channel, tenant=tenant, ndr_id=ndr))
+            existing = select(Conversation).filter_by(channel=channel, ndr_id=ndr)
+            if channel != "live":
+                existing = existing.where(Conversation.tenant == tenant)
+            prior = session.scalar(existing.order_by(Conversation.created_at, Conversation.id).limit(1))
             if prior is not None:
                 return prior.id
             if channel == "live":
@@ -111,16 +125,18 @@ class Service:
                 if active:
                     raise ServiceError(409, "destination_has_active_conversation")
             conversation = Conversation(
-                channel=channel, tenant=tenant, ndr_id=ndr, awb=awb, brand=str(event.get("brand", ""))[:100],
+                channel=channel, tenant=tenant, ndr_id=ndr, awb=awb, brand=brand,
                 reason=reason, language=preferred, subject=subject, private=private, state="COLLECTING_DETAILS",
                 created_at=now, attempted_at=attempted,
             )
             session.add(conversation)
             session.flush()
-            audit(session, conversation.id, "ndr_ingested", now, source=channel, approved_by=self.settings.ops_actor if approved else "")
+            if approved:
+                actor = actor or self.settings.ops_actor
+            audit(session, conversation.id, "ndr_ingested", now, source=channel, approved_by=actor if approved else "", actor=actor or "")
             if approval_reference:
                 audit(session, conversation.id, "live_approval_recorded", now,
-                      evidence=self.store.digest(approval_reference), actor=self.settings.ops_actor)
+                      evidence=self.store.digest(approval_reference), actor=actor or self.settings.ops_actor)
             if session.get(Suppression, subject):
                 conversation.state = "OPTED_OUT"
                 self.write_intent(session, conversation, "opt_out", {})
@@ -197,19 +213,19 @@ class Service:
             c = self.use_conversation(session, cid, channel)
             return self._inbound(session, c, text, provider_id)
 
-    def change_chat_link(self, cid, revoke=False):
+    def change_chat_link(self, cid, revoke=False, *, actor=None):
         with self.store.lock, self.store.session.begin() as session:
             self.use_conversation(session, cid, "sandbox")
             link = session.get(ChatLink, cid)
             if revoke:
                 if link is not None:
                     session.delete(link)
-                    audit(session, cid, "chat_link_revoked", self.clock(), actor=self.settings.ops_actor)
+                    audit(session, cid, "chat_link_revoked", self.clock(), actor=actor or self.settings.ops_actor)
                 return {"revoked": True}
             token = token_urlsafe(32)
             expires_at = self.clock() + 48 * 3600
             session.merge(ChatLink(conversation_id=cid, digest=self.store.digest(token), expires_at=expires_at))
-            audit(session, cid, "chat_link_created", self.clock(), actor=self.settings.ops_actor)
+            audit(session, cid, "chat_link_created", self.clock(), actor=actor or self.settings.ops_actor)
             return {"token": token, "expires_at": expires_at}
 
     def customer_chat(self, token, text=None, request_id=None):
@@ -419,7 +435,7 @@ class Service:
                 return self.handover(session, c, "pincode_check_unavailable")
             return self.propose(session, c, "address", fields)
         if c.reason in {"CUSTOMER_REFUSED", "NOT_ORDERED"}:
-            return self.propose(session, c, "rto", {"reason": "customer_refused"})
+            return p.copy("return_choice", c.language)
         if c.reason == "COD_NOT_READY":
             return p.copy("payment", c.language)
         return self.handover(session, c, "unclassified")
@@ -520,6 +536,10 @@ class Service:
                 elif job.kind == "no_reply":
                     self.handover(session, c, "no_response")
 
+    def record_worker_heartbeat(self):
+        with self.store.lock, self.store.session.begin() as session:
+            get_locked(session, Control, "worker_health").value = {"last_success_at": self.clock()}
+
     def dispatch(self, job_id, cid):
         # Persist submission before network I/O. A crash or ambiguous acknowledgement
         # is escalated instead of automatically sending the same message again.
@@ -527,7 +547,7 @@ class Service:
             gate = self.gate(session)
             c = self.use_conversation(session, cid, "live")
             job = get_locked(session, Job, job_id)
-            if job.state != "pending":
+            if job.state != "pending" or job.due > self.clock():
                 return
             message = session.get(Message, job.payload["message"])
             if not self.can_dispatch(session, gate, c, job, message):
@@ -535,6 +555,15 @@ class Service:
             job.state = "submitting"
             job.due = self.clock() + 30
             message.status = "submitting"
+            purpose, awb = job.payload["purpose"], c.awb
+
+        eligible = True
+        if purpose in {"initial", "reminder"}:
+            try:
+                eligible = self.live_shipment_eligible(awb)
+            except UpstreamError:
+                eligible = None
+
         with self.store.lock, self.store.session.begin() as session:
             gate = self.gate(session)
             c = self.use_conversation(session, cid, "live")
@@ -547,7 +576,17 @@ class Service:
                     job.state = "pending"
                     message.status = "queued"
                 return
-            purpose = job.payload["purpose"]
+            if eligible is None:
+                job.state, message.status = "pending", "queued"
+                job.due = self.clock() + 60
+                audit(session, c.id, "dispatch_deferred", self.clock(), reason="shipment_verification_unavailable")
+                return
+            if not eligible:
+                job.state = message.status = "cancelled"
+                audit(session, c.id, "dispatch_cancelled", self.clock(), reason="shipment_not_eligible")
+                if c.state not in p.TERMINAL:
+                    self.handover(session, c, "shipment_not_eligible")
+                return
             template = None
             if purpose in {"initial", "reminder"}:
                 template = self.settings.template(purpose, c.language)
@@ -600,18 +639,28 @@ class Service:
         with self.store.lock, self.store.session.begin() as session:
             self.gate(session)
             message = session.scalar(select(Message).filter_by(provider_id=message_id))
-            if message is None or statuses.get(message.status, 0) >= statuses[status]:
+            if message is None:
+                return
+            advanced = statuses.get(message.status, 0) < statuses[status]
+            contact_receipt = status in {"delivered", "read"}
+            if not advanced and not contact_receipt:
                 return
             c = self.use_conversation(session, message.conversation_id, "live")
-            message.status = status
-            audit(session, c.id, "provider_receipt", self.clock(), status=status, message_id=message.id)
-            if status in {"delivered", "read"} and c.contacted_at is None:
-                c.contacted_at = max(c.created_at, min(at, self.clock()))
+            now = self.clock()
+            contact_at = max(c.created_at, min(at, now))
+            earlier_contact = contact_receipt and (c.contacted_at is None or contact_at < c.contacted_at)
+            if not advanced and not earlier_contact:
+                return
+            if advanced:
+                message.status = status
+            if earlier_contact:
+                c.contacted_at = contact_at
+            audit(session, c.id, "provider_receipt", now, status=status, message_id=message.id, provider_at=contact_at)
             if status == "failed" and c.state not in p.TERMINAL:
                 self.cancel_jobs(session, c)
                 self.handover(session, c, "delivery_failed")
 
-    def operator(self, cid, action, text=None, request_id=None):
+    def operator(self, cid, action, text=None, request_id=None, *, actor=None):
         with self.store.lock, self.store.session.begin() as session:
             self.gate(session)
             c = self.use_conversation(session, cid)
@@ -626,7 +675,7 @@ class Service:
             if c.state in p.TERMINAL or c.state == "EXECUTING_WRITE":
                 raise ServiceError(409, "conversation_unavailable")
             now = self.clock()
-            actor = self.settings.ops_actor
+            actor = actor or self.settings.ops_actor
             if action == "take":
                 if c.owner and c.owner != actor and c.lease_until > now:
                     raise ServiceError(409, "already_claimed")
@@ -682,31 +731,37 @@ class Service:
                 query = query.where(Message.id.in_(ids))
             return [{"text": row.text} for row in session.scalars(query)]
 
-    def shipment_outcome(self, cid, outcome, rescued, reference):
+    def shipment_outcome(self, cid, outcome, rescued, reference, *, actor=None):
         now = self.clock()
         with self.store.lock, self.store.session.begin() as session:
             c = self.use_conversation(session, cid, "live")
             if c.contacted_at is None or (outcome == "reattempt_delivered" and not c.reattempt_confirmed):
                 raise ServiceError(409, "ineligible_outcome")
-            if rescued:
-                if outcome not in {"delivered", "reattempt_delivered"}:
-                    raise ServiceError(400, "rescue_requires_delivery")
+            if rescued and outcome not in {"delivered", "reattempt_delivered"}:
+                raise ServiceError(400, "rescue_requires_delivery")
+            if rescued or outcome == "rto_completed":
+                actions = ("address", "reattempt", "prepaid") if rescued else ("rto",)
                 write = session.scalar(
                     select(WriteIntent.key).where(
-                        WriteIntent.conversation_id == cid, WriteIntent.action.in_(("address", "reattempt", "prepaid")),
+                        WriteIntent.conversation_id == cid, WriteIntent.action.in_(actions),
                         WriteIntent.status.in_(("applied", "reconciled")),
                     ).limit(1)
                 )
                 if write is None:
-                    raise ServiceError(409, "no_confirmed_rescue_action")
+                    raise ServiceError(409, "no_confirmed_rescue_action" if rescued else "ineligible_outcome")
             c.delivery, c.rescued = outcome, rescued
-            audit(session, c.id, "shipment_outcome_recorded", now, outcome=outcome, rescued=rescued, evidence=self.store.digest(reference), actor=self.settings.ops_actor)
+            audit(session, c.id, "shipment_outcome_recorded", now, outcome=outcome, rescued=rescued, evidence=self.store.digest(reference), actor=actor or self.settings.ops_actor)
 
-    def set_cost(self, paise):
+    def set_cost(self, paise, *, actor=None):
         with self.store.lock, self.store.session.begin() as session:
-            control = get_locked(session, Control, "pilot_cost")
+            cohort = self.settings.pilot_cohort
+            base = get_locked(session, Control, "pilot_cost")
+            control = base if cohort == "pilot" else session.get(Control, pilot_cost_id(cohort))
+            if control is None:
+                control = Control(id=pilot_cost_id(cohort))
+                session.add(control)
             control.value = {"paise": paise}
-            audit(session, None, "pilot_cost_recorded", self.clock(), paise=paise, actor=self.settings.ops_actor)
+            audit(session, None, "pilot_cost_recorded", self.clock(), cohort=cohort, paise=paise, actor=actor or self.settings.ops_actor)
 
     def transcript(self, session, cid):
         messages = session.scalars(select(Message).filter_by(conversation_id=cid).order_by(Message.id))

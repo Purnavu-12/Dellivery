@@ -14,7 +14,7 @@ The web app forwards same-origin `/api/` to FastAPI. Operations requests require
 | `PUT /api/ops/messaging` | Pause or resume live sends with `{"enabled":false}` or `true` |
 | `POST /api/ops/live` | Approve one live NDR using `awb`, `destination`, `opted_in:true`, and `approval_reference`. Optional `language` is `en`, `hinglish`, `hi`, or `ta`. |
 | `PUT /api/ops/conversations/{id}/outcome` | Record a verified `outcome`, `rescued` flag and `evidence_reference` |
-| `GET /api/ops/metrics` | Read live pilot counts, rates, latency and cost |
+| `GET /api/ops/metrics` | Read live pilot counts, rates, latency and cost. Optional `cohort` selects an earlier cohort. |
 | `PUT /api/ops/pilot-cost` | Set total pilot operating cost using nonnegative integer `paise` |
 | `GET /api/ops/integrations` | Read configuration state and last activity for the three integrations |
 | `POST /api/ops/integrations/tms/check` | Verify sandbox credentials with a read-only TMS request |

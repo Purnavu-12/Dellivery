@@ -158,6 +158,7 @@ class Store:
                 ("live_messaging", {"enabled": False}),
                 ("ingest", {}),
                 ("pilot_cost", {"paise": None}),
+                ("worker_health", {"last_success_at": None}),
                 ("sandbox_poll", {"page": 1, "due": 0}),
             ):
                 if conn.execute(Control.__table__.select().where(Control.id == key)).first() is None:

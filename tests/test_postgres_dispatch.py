@@ -16,21 +16,30 @@ def test_cross_process_dispatch_pause_and_intake_serialization():
     from dataclasses import replace
 
     config = replace(
-        settings(live_configured=True, whatsapp_phone_id="123456", whatsapp_version="v26.0",
+        settings(live_configured=True, live_url="https://tms.invalid", live_key="synthetic-live-tms",
+                 whatsapp_phone_id="123456", whatsapp_version="v26.0",
                  initial_template="ndr_initial", reminder_template="ndr_reminder"),
         database_url=os.environ["DELLIVERY_TEST_POSTGRES_URL"],
     )
     entered = Event()
     return_response = Event()
+    verifying = Event()
+    finish_verification = Event()
     sends = []
+    now = START
 
-    def transport(_request):
+    def transport(request):
+        if request.method == "GET":
+            if request.url.path.endswith("/PG0002"):
+                verifying.set()
+                assert finish_verification.wait(5)
+            return httpx.Response(200, json={"status": "ndr", "opted_out": False})
         sends.append("submitted")
         entered.set()
         assert return_response.wait(5)
         return httpx.Response(200, json={"messages": [{"id": "postgres-controlled-recipient"}]})
 
-    service = Service(config, clock=lambda: START, client=httpx.Client(transport=httpx.MockTransport(transport)))
+    service = Service(config, clock=lambda: now, client=httpx.Client(transport=httpx.MockTransport(transport)))
     operator = Service(config, clock=lambda: START)
     service.store.initialize()
     live = service.start(EVENT, "live", "pilot", destination="919000000010", approved=True)
@@ -52,6 +61,15 @@ def test_cross_process_dispatch_pause_and_intake_serialization():
         assert pause.result(timeout=5) == {"enabled": False}
         dispatch.result(timeout=5)
         service.dispatch(second, later)
+        service.toggle(True)
+        now += 5
+        revalidating = pool.submit(service.dispatch, second, later)
+        try:
+            assert verifying.wait(4)
+            assert pool.submit(operator.toggle, False).result(timeout=2) == {"enabled": False}
+        finally:
+            finish_verification.set()
+        revalidating.result(timeout=5)
         intake_one = pool.submit(service.start, EVENT, "sandbox", "sandbox")
         intake_two = pool.submit(operator.start, EVENT, "sandbox", "sandbox")
         assert intake_one.result(timeout=5) == intake_two.result(timeout=5)

@@ -14,8 +14,9 @@ export type Detail = QueueRow & {
   chat_link_expires_at?: number | null; reply_window_closed?: boolean;
 };
 export type Metrics = Record<string, number | null>;
-export type Gate = { enabled: boolean; configured: boolean; sandbox_enabled?: boolean };
+export type Gate = { enabled: boolean; configured: boolean; sandbox_enabled?: boolean; actor?: string; can_manage_live?: boolean };
 export type IntegrationState = {
+  worker?: { healthy: boolean; last_success_at: number | null; due_jobs: number };
   web: { enabled: boolean; last_activity: number | null };
   tms: { configured: boolean; intake: string; last_activity: number | null };
   whatsapp: { configured: boolean; enabled: boolean; last_activity: number | null };
@@ -40,6 +41,7 @@ export const percent = (value: number | null | undefined) => value == null ? "â€
 
 const errors: Record<string, string> = {
   unauthorized: "That access token didnâ€™t work.",
+  lead_required: "This action requires a pilot lead.",
   request_budget: "Too many requests. Try again in a moment.",
   reply_window_closed: "The WhatsApp reply window is closed.",
   operator_lease_required: "Your takeover expired. Take over again to send.",
@@ -49,6 +51,7 @@ const errors: Record<string, string> = {
   sandbox_unconfigured: "Configure a sandbox tenant key before testing this connection.",
   chat_link_unavailable: "This chat link has expired or been replaced. Ask the delivery team for a fresh link.",
   ndr_not_found: "No failed-delivery case was found for this shipment.",
+  tms_retry_exhausted: "The transport system is temporarily unavailable. Try again shortly.",
 };
 export class ApiError extends Error {
   constructor(readonly code: string, readonly status: number) {
@@ -57,8 +60,11 @@ export class ApiError extends Error {
 }
 
 export async function api<T>(token: string, path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
+  const headers = new Headers();
+  if (token) headers.set("Authorization", "Bearer " + token);
+  if (body !== undefined) headers.set("Content-Type", "application/json");
   const response = await fetch("/api/" + path, {
-    method, headers: { Authorization: "Bearer " + token, ...(body === undefined ? {} : { "Content-Type": "application/json" }) },
+    method, headers,
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: "no-store", signal,
   });

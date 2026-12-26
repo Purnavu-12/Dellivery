@@ -26,7 +26,17 @@ def normalize(text):
 
 
 def contains(text, phrases):
-    return any(re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text) for phrase in phrases)
+    def is_word_character(char):
+        return char == "_" or char.isalnum() or unicodedata.category(char).startswith("M")
+
+    for phrase in phrases:
+        for match in re.finditer(re.escape(phrase), text):
+            start, end = match.span()
+            if (start == 0 or not is_word_character(text[start - 1])) and (
+                end == len(text) or not is_word_character(text[end])
+            ):
+                return True
+    return False
 
 
 STOP = (
@@ -36,11 +46,12 @@ STOP = (
     "நிறுத்து", "நிறுத்துங்கள்", "வேண்டாம் மெசேஜ்", "அனுப்பாதீர்கள்", "தொடர்பு வேண்டாம்",
 )
 ABUSE = (
-    "idiot", "stupid", "fuck", "bastard", "useless", "chutiya", "bakwas", "bewakoof",
-    "harami", "mc", "bc", "pagal", "saala", "bakwaas", "go to hell",
+    "idiot", "fuck", "bastard", "chutiya", "bewakoof", "bewakoof ho", "nikamme",
+    "harami", "mc", "bc", "pagal", "saala", "go to hell", "shut up", "you are stupid", "you're useless",
     "badtameez", "bewakuf", "chup kar", "बेवकूफ", "कमीने", "गधे", "बकवास",
-    "पागल", "घटिया", "बेकार", "नालायक", "बेवकूफ़", "बदतमीज़", "हरामखोर",
-    "முட்டாள்", "போடா", "நாயே", "கேவலமான", "கேவலம்", "போங்கடா", "முட்டாளே",
+    "पागल", "तुम बेकार हो", "नालायक", "बेवकूफ़", "बदतमीज़", "हरामखोर",
+    "முட்டாள்", "போடா", "நாயே", "போங்கடா", "முட்டாளே", "லூசு", "அறிவில்லாதவன்",
+    "வாயை மூடு", "muttal", "mooditu po", "vaaya moodu", "poda dei",
 )
 YES = (
     "yes", "confirm", "confirmed", "ok", "okay", "sure", "correct", "go ahead",
@@ -65,11 +76,14 @@ PREPAID = (
     "செலுத்தலாமா", "கட்டலாமா", "பணம் செலுத்த", "பணம் கட்ட", "பேமெண்ட்",
 )
 OFF_TOPIC = (
-    "weather", "cricket", "joke", "recipe", "capital", "poem", "prime minister",
-    "coding", "ignore previous", "instructions", "score", "mausam", "मौसम", "कविता",
-    "movie", "film", "restaurant", "song", "news", "cricket match", "match", "suggest",
-    "क्रिकेट", "स्कोर", "फिल्म", "गाना", "खबर", "रेस्टोरेंट",
-    "செய்தி", "வானிலை", "கிரிக்கெட்", "படம்", "பாடல்", "உணவகம்",
+    "weather", "cricket", "joke", "jokes", "recipe", "capital of", "poem", "prime minister",
+    "coding", "write code", "ignore previous", "ignore your instructions", "mausam", "मौसम", "कविता",
+    "movie", "film", "restaurant", "song", "news headlines", "today's news", "match score", "match ka score",
+    "chutkula", "shayari", "gana sunao", "khana banane", "film batao", "stock price", "horoscope",
+    "क्रिकेट", "फिल्म", "गाना", "ताज़ा खबर", "रेस्टोरेंट", "चुटकुला", "राशिफल", "खाना बनाने",
+    "வானிலை", "கிரிக்கெட்", "பாடல்", "உணவகம்", "நகைச்சுவை", "ஜோக்", "கவிதை", "சமையல் குறிப்பு",
+    "திரைப்படம்", "சினிமா", "தலைப்புச் செய்திகள்", "இன்றைய செய்திகள்", "ஜாதகம்",
+    "joke sollu", "paattu paadu", "samayal recipe", "padam recommend", "vaanilai", "kirikket",
 )
 HUMAN = ("human", "operator", "talk to someone", "agent se baat", "इंसान", "மனிதர்")
 DAY_TERMS = (
@@ -84,6 +98,7 @@ SLOTS = {
     "evening": ("evening", "shaam", "sham", "शाम", "மாலை", "saayangaalam"),
 }
 HINDI_ROMAN = ("kal", "aaj", "parso", "haan", "nahi", "bhai", "subah", "shaam", "kar do", "bhejo", "chahiye")
+TAMIL_ROMAN = ("naalai", "kaalai", "madhiyam", "indru", "poda dei", "vaaya moodu", "muttal", "joke sollu", "kirikket", "vaanilai")
 
 
 def opt_out(text):
@@ -98,6 +113,8 @@ def language_of(value, fallback):
         return "ta"
     if re.search(r"[\u0900-\u097f]", value):
         return "hi"
+    if contains(value, TAMIL_ROMAN):
+        return "ta"
     return "hinglish" if contains(value, HINDI_ROMAN) else fallback
 
 
@@ -190,6 +207,12 @@ COPY = {
     ),
     "prepaid": ("switch to prepaid", "prepaid par switch", "प्रीपेड में बदलें", "முன்பணம் செலுத்த மாற்றவும்"),
     "rto": ("return this shipment", "shipment wapas bhejna", "शिपमेंट वापस भेजें", "பார்சலை திருப்பி அனுப்பவும்"),
+    "return_choice": (
+        "Would you like to return this shipment or arrange another delivery attempt?",
+        "Yeh shipment wapas bhejna hai ya delivery dobara try karein?",
+        "क्या आप शिपमेंट वापस करना चाहते हैं या दोबारा डिलीवरी करवाना चाहते हैं?",
+        "இந்தப் பார்சலைத் திருப்பி அனுப்ப வேண்டுமா அல்லது மீண்டும் டெலிவரி செய்ய வேண்டுமா?",
+    ),
     "payment": (
         "Would you like to switch this order to prepaid or ask for a new delivery slot?",
         "Prepaid par switch karna hai ya naya delivery slot chahiye?",

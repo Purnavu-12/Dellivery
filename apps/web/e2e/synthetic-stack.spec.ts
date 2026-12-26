@@ -37,6 +37,22 @@ test("a judge can confirm a reattempt through the documented evaluator API", asy
   })]);
 });
 
+test("the evaluator page takes a sandbox shipment through customer confirmation", async ({ page }) => {
+  await page.goto("/evaluate");
+  await page.getByLabel("Shipment AWB").fill(`EVAL-${randomUUID()}`);
+  await page.getByLabel("TMS sandbox key").fill("synthetic-eval-tms");
+  await page.getByRole("button", { name: "Open shipment" }).click();
+  await expect(page.getByRole("heading", { name: "Conversation", exact: true })).toBeVisible();
+  const message = page.getByLabel("Customer message");
+  await message.fill("tomorrow morning");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByText(/2026-12-22/)).toBeVisible();
+  await message.fill("YES");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.getByText("Your confirmed change has been recorded.")).toBeVisible();
+  await expect(page.getByLabel("TMS sandbox key")).toHaveCount(0);
+});
+
 test("an operator can open chat and verify a customer's reconciled reattempt", async ({ page, request }) => {
   const awb = `CHAT-${randomUUID()}`;
   await page.goto("/");

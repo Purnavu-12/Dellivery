@@ -6,6 +6,8 @@ Choose **Pause all live sends** in the console. The authenticated emergency-cont
 
 Review queued outreach and check live configuration before resuming. Check the failed and uncertain queues when a provider or TMS error resolves. Avoid manual rescheduling until the previous TMS result is verified.
 
+When **Integrations** shows a stale background worker, check the worker process and database connection. The due-job count includes work held during a messaging pause. After restarting, confirm the heartbeat is current and review any failed or uncertain writes before resuming.
+
 ## TMS errors
 
 - **Pending** means that a confirmed change is waiting for a worker or request budget.
@@ -16,5 +18,7 @@ Review queued outreach and check live configuration before resuming. Check the f
 ## Pilot reporting
 
 Record verified carrier results in the conversation. In Pilot reporting, enter total pilot operating costs in INR for the same cohort and period. Report denominator counts with the rates. Sandbox and evaluation traffic is excluded.
+
+Set `PILOT_BRAND` to the approved brand name and `PILOT_COHORT` to the identifier for the reporting period before the first approval. Use a new cohort ID when starting a new period. Earlier reports remain available through `GET /api/ops/metrics?cohort=<id>`. A confirmed return represents TMS authorization. Record **Return completed** after verifying the carrier outcome.
 
 Do not export conversation bodies to shared support threads or logs. Use the shipment reference in an authorized system to investigate private details.

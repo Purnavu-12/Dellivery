@@ -3,18 +3,18 @@ import hmac
 import json
 import re
 from contextlib import asynccontextmanager, contextmanager
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NamedTuple
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints
 from redis.exceptions import RedisError
 from sqlalchemy import func, or_, select, text
 
 from .config import Settings
-from .db import Control, Conversation, Event, WriteIntent
+from .db import Control, Conversation, Event, Job, WriteIntent
 from .integrations import UpstreamError
 from .metrics import live_metrics
 from .service import Service, ServiceError, phone, summary
@@ -22,6 +22,11 @@ from .service import Service, ServiceError, phone, summary
 
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class OpsPrincipal(NamedTuple):
+    name: str
+    role: str
 
 
 class StartEval(Input):
@@ -45,7 +50,7 @@ class LiveInput(Input):
     awb: str = Field(min_length=1, max_length=100)
     destination: str = Field(min_length=8, max_length=30)
     opted_in: Literal[True]
-    approval_reference: str = Field(min_length=1, max_length=128)
+    approval_reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
     language: Literal["en", "hinglish", "hi", "ta"] | None = None
 
 
@@ -58,9 +63,9 @@ class GateInput(Input):
 
 
 class OutcomeInput(Input):
-    outcome: Literal["delivered", "reattempt_delivered", "delivery_failed"]
+    outcome: Literal["delivered", "reattempt_delivered", "delivery_failed", "rto_completed"]
     rescued: bool
-    evidence_reference: str = Field(min_length=1, max_length=128)
+    evidence_reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 
 
 class CostInput(Input):
@@ -155,7 +160,7 @@ def serialize_eval(service, cid):
                 connection.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": lock_id})
 
 
-def create_app(settings=None, service=None):
+def create_app(settings=None, service=None, *, evaluator_only=False):
     config = settings or Settings()
     config.validate()
     service = service or Service(config)
@@ -188,7 +193,19 @@ def create_app(settings=None, service=None):
             raise ServiceError(401, "unauthorized")
 
     def ops(authorization: Annotated[str | None, Header()] = None):
+        if config.ops_accounts:
+            supplied = (authorization or "").encode()
+            for name, account in config.ops_accounts.items():
+                if hmac.compare_digest(supplied, f"Bearer {account['token']}".encode()):
+                    return OpsPrincipal(name, account["role"])
+            raise ServiceError(401, "unauthorized")
         check_token(config.ops_token, authorization)
+        return OpsPrincipal(config.ops_actor, "lead")
+
+    def require_lead(principal: Annotated[OpsPrincipal, Depends(ops)]):
+        if principal.role != "lead":
+            raise ServiceError(403, "lead_required")
+        return principal
 
     def evaluator(authorization: Annotated[str | None, Header()] = None):
         if config.eval_token:
@@ -216,26 +233,37 @@ def create_app(settings=None, service=None):
                 replies.extend(service.execute_writes(cid))
                 return {"messages": service.replies(cid, replies)}
 
-    @app.get("/api/ops/metrics", dependencies=[Depends(ops)])
-    def metrics():
-        with service.store.session() as session:
-            return live_metrics(session)
+    if evaluator_only:
+        return app
 
-    @app.get("/api/ops/messaging", dependencies=[Depends(ops)])
-    def messaging():
+    @app.get("/api/ops/metrics", dependencies=[Depends(ops)])
+    def metrics(cohort: Annotated[str | None, Query(pattern=r"^[a-z0-9][a-z0-9_-]{0,17}$")] = None):
+        with service.store.session() as session:
+            return live_metrics(session, cohort or config.pilot_cohort)
+
+    @app.get("/api/ops/messaging")
+    def messaging(principal: Annotated[OpsPrincipal, Depends(ops)]):
         with service.store.session() as session:
             return {**session.get(Control, "live_messaging").value, "configured": config.live_configured,
-                    "sandbox_enabled": config.sandbox_enabled}
+                    "sandbox_enabled": config.sandbox_enabled, "actor": principal.name,
+                    "can_manage_live": principal.role == "lead"}
 
     @app.get("/api/ops/integrations", dependencies=[Depends(ops)])
     def integrations():
         with service.store.session() as session:
+            now = service.clock()
+            heartbeat = session.get(Control, "worker_health").value["last_success_at"]
+            due_jobs = session.scalar(select(func.count(Job.id)).join(
+                Conversation, Job.conversation_id == Conversation.id,
+            ).where(Job.state == "pending", Job.due <= now, Conversation.channel != "eval"))
             last_web = session.scalar(select(func.max(Event.at)).where(Event.kind == "chat_link_created"))
             last_ingest = session.scalar(select(func.max(Event.at)).join(
                 Conversation, Event.conversation_id == Conversation.id,
             ).where(Event.kind == "ndr_ingested", Conversation.channel == "sandbox"))
             last_receipt = session.scalar(select(func.max(Event.at)).where(Event.kind == "provider_receipt"))
             return {
+                "worker": {"healthy": heartbeat is not None and now - heartbeat <= 60,
+                           "last_success_at": heartbeat, "due_jobs": due_jobs},
                 "web": {"enabled": config.sandbox_enabled, "last_activity": last_web},
                 "tms": {
                     "configured": config.sandbox_enabled and bool(config.sandbox_key),
@@ -256,13 +284,15 @@ def create_app(settings=None, service=None):
         service.tms("sandbox").page()
         return {"verified_at": service.clock()}
 
-    @app.put("/api/ops/messaging", dependencies=[Depends(ops)])
-    def change_gate(body: GateInput):
-        return service.toggle(body.enabled)
+    @app.put("/api/ops/messaging")
+    def change_gate(body: GateInput, principal: Annotated[OpsPrincipal, Depends(ops)]):
+        if body.enabled:
+            require_lead(principal)
+        return service.toggle(body.enabled, actor=principal.name)
 
-    @app.put("/api/ops/pilot-cost", dependencies=[Depends(ops)])
-    def record_cost(body: CostInput):
-        service.set_cost(body.paise)
+    @app.put("/api/ops/pilot-cost")
+    def record_cost(body: CostInput, principal: Annotated[OpsPrincipal, Depends(require_lead)]):
+        service.set_cost(body.paise, actor=principal.name)
         return {"recorded": True}
 
     @app.get("/api/ops/conversations", dependencies=[Depends(ops)])
@@ -302,41 +332,39 @@ def create_app(settings=None, service=None):
     def detail(cid: str):
         return service.detail(cid)
 
-    @app.post("/api/ops/conversations/{cid}/take", dependencies=[Depends(ops)])
-    def take(cid: str):
-        service.operator(cid, "take")
+    @app.post("/api/ops/conversations/{cid}/take")
+    def take(cid: str, principal: Annotated[OpsPrincipal, Depends(ops)]):
+        service.operator(cid, "take", actor=principal.name)
         return service.detail(cid)
 
-    @app.post("/api/ops/conversations/{cid}/release", dependencies=[Depends(ops)])
-    def release(cid: str):
-        service.operator(cid, "release")
+    @app.post("/api/ops/conversations/{cid}/release")
+    def release(cid: str, principal: Annotated[OpsPrincipal, Depends(ops)]):
+        service.operator(cid, "release", actor=principal.name)
         return service.detail(cid)
 
-    @app.post("/api/ops/conversations/{cid}/message", dependencies=[Depends(ops)])
-    def operator_message(cid: str, body: OperatorMessage):
-        service.operator(cid, "message", body.text, str(body.request_id) if body.request_id else None)
+    @app.post("/api/ops/conversations/{cid}/message")
+    def operator_message(cid: str, body: OperatorMessage, principal: Annotated[OpsPrincipal, Depends(ops)]):
+        service.operator(cid, "message", body.text, str(body.request_id) if body.request_id else None, actor=principal.name)
         return service.detail(cid)
 
-    @app.put("/api/ops/conversations/{cid}/outcome", dependencies=[Depends(ops)])
-    def record_outcome(cid: str, body: OutcomeInput):
-        service.shipment_outcome(cid, body.outcome, body.rescued, body.evidence_reference)
+    @app.put("/api/ops/conversations/{cid}/outcome")
+    def record_outcome(cid: str, body: OutcomeInput, principal: Annotated[OpsPrincipal, Depends(ops)]):
+        service.shipment_outcome(cid, body.outcome, body.rescued, body.evidence_reference, actor=principal.name)
         return {"recorded": True}
 
-    @app.post("/api/ops/live", dependencies=[Depends(ops)])
-    def approve_live(body: LiveInput):
+    @app.post("/api/ops/live")
+    def approve_live(body: LiveInput, principal: Annotated[OpsPrincipal, Depends(require_lead)]):
         if not config.live_configured:
             raise ServiceError(409, "live_unconfigured")
         event = service.tms("live").find_ndr(body.awb)
-        shipment = service.tms("live").shipment(body.awb)
-        snapshot = shipment.get("shipment", shipment)
-        if str(snapshot.get("status", "")).lower() not in {"ndr", "ndr_open", "open", "pending_ndr"} or snapshot.get("opted_out") is not False:
+        if not service.live_shipment_eligible(body.awb):
             raise ServiceError(409, "shipment_not_eligible")
         destination = phone(body.destination)
         customer = event.get("customer")
         if isinstance(customer, dict) and customer.get("phone") and phone(customer["phone"]) != destination:
             raise ServiceError(409, "destination_mismatch")
-        cid = service.start(event, "live", "pilot", destination=destination, approved=True,
-                            language=body.language, approval_reference=body.approval_reference)
+        cid = service.start(event, "live", config.pilot_cohort, destination=destination, approved=True,
+                            language=body.language, approval_reference=body.approval_reference, actor=principal.name)
         return {"conversation_id": cid}
 
     if config.sandbox_enabled:
@@ -345,13 +373,13 @@ def create_app(settings=None, service=None):
                 raise ServiceError(404, "chat_link_unavailable")
             return authorization[7:]
 
-        @app.post("/api/ops/conversations/{cid}/chat-link", dependencies=[Depends(ops)])
-        def create_chat_link(cid: str):
-            return service.change_chat_link(cid)
+        @app.post("/api/ops/conversations/{cid}/chat-link")
+        def create_chat_link(cid: str, principal: Annotated[OpsPrincipal, Depends(ops)]):
+            return service.change_chat_link(cid, actor=principal.name)
 
-        @app.delete("/api/ops/conversations/{cid}/chat-link", dependencies=[Depends(ops)])
-        def revoke_chat_link(cid: str):
-            return service.change_chat_link(cid, revoke=True)
+        @app.delete("/api/ops/conversations/{cid}/chat-link")
+        def revoke_chat_link(cid: str, principal: Annotated[OpsPrincipal, Depends(ops)]):
+            return service.change_chat_link(cid, revoke=True, actor=principal.name)
 
         @app.get("/api/chat")
         def get_customer_chat(token: Annotated[str, Depends(chat_token)]):
@@ -363,9 +391,10 @@ def create_app(settings=None, service=None):
                 raise ServiceError(400, "empty_message")
             return service.customer_chat(token, body.text.strip(), str(body.request_id))
 
-        @app.post("/api/ops/sandbox", dependencies=[Depends(ops)])
-        def start_sandbox(body: SandboxInput):
-            return {"conversation_id": service.start(service.tms("sandbox").find_ndr(body.awb), "sandbox", "sandbox")}
+        @app.post("/api/ops/sandbox")
+        def start_sandbox(body: SandboxInput, principal: Annotated[OpsPrincipal, Depends(ops)]):
+            cid = service.start(service.tms("sandbox").find_ndr(body.awb), "sandbox", "sandbox", actor=principal.name)
+            return {"conversation_id": cid}
 
         @app.post("/api/ops/sandbox/{cid}/messages", dependencies=[Depends(ops)])
         def sandbox_message(cid: str, body: MessageInput):

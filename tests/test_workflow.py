@@ -204,10 +204,14 @@ def test_opt_out_and_kill_switch_isolate_other_channels():
 
 def test_pause_blocks_dispatch_and_resume_requires_current_gate():
     current = [START]
-    config = settings(live_configured=True, initial_template="ndr_initial", reminder_template="ndr_reminder",
+    config = settings(live_configured=True, live_url="https://tms.invalid", live_key="synthetic-live-tms",
+                      initial_template="ndr_initial", reminder_template="ndr_reminder",
                       whatsapp_version="v26.0", whatsapp_phone_id="123456")
     calls = []
     def transport(request):
+        if request.method == "GET":
+            assert request.url.path == f"/v1/shipments/{EVENT['awb']}"
+            return httpx.Response(200, json={"status": "ndr", "opted_out": False})
         calls.append(request)
         return httpx.Response(200, json={"messages": [{"id": "provider-123"}]})
     service = service_for(config, httpx.MockTransport(transport), lambda: current[0])
@@ -218,15 +222,74 @@ def test_pause_blocks_dispatch_and_resume_requires_current_gate():
     current[0] += 6
     service.process_due()
     assert len(calls) == 1
-    service.receipt("provider-123", "delivered", current[0])
+    current[0] += 30
+    service.receipt("provider-123", "read", START + 20)
+    service.receipt("provider-123", "delivered", START + 10)
+    service.receipt("provider-123", "delivered", START + 10)
     service.toggle(False)
     current[0] += 60 * 46
     service.process_due()
     service.process_due()
     assert len(calls) == 1
     with service.store.session() as session:
-        assert session.get(Conversation, live).contacted_at is not None
+        assert session.get(Conversation, live).contacted_at == START + 10
+        assert session.scalar(select(Message).filter_by(provider_id="provider-123")).status == "read"
+        receipts = list(session.scalars(select(Event).filter_by(conversation_id=live, kind="provider_receipt")))
+        assert len(receipts) == 2
         assert not session.get(Conversation, live).owner
+
+
+@pytest.mark.parametrize("snapshot", [{"status": "closed", "opted_out": False}, {"status": "ndr", "opted_out": True}])
+def test_resume_skips_shipments_no_longer_eligible(snapshot):
+    calls = []
+    current = [START]
+
+    def transport(request):
+        calls.append(request.method)
+        assert request.method == "GET"
+        return httpx.Response(200, json={"shipment": snapshot})
+
+    config = settings(live_configured=True, live_url="https://tms.invalid", live_key="synthetic-live-tms")
+    service = service_for(config, httpx.MockTransport(transport), lambda: current[0])
+    cid = service.start(EVENT, "live", "pilot", destination="919000000002", approved=True)
+    service.process_due()
+    assert calls == []
+    service.toggle(True)
+    current[0] += 5
+    service.process_due()
+    service.process_due()
+    detail = service.detail(cid)
+    assert calls == ["GET"]
+    assert detail["state"] == "HANDED_TO_OPS"
+    assert detail["messages"][0]["status"] == "cancelled"
+    assert any(event["data"].get("reason") == "shipment_not_eligible" for event in detail["timeline"])
+
+
+def test_live_outreach_waits_for_shipment_revalidation_after_tms_outage():
+    calls = []
+    now = START
+    available = False
+
+    def transport(request):
+        calls.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json={"status": "ndr", "opted_out": False}) if available else httpx.Response(503)
+        return httpx.Response(200, json={"messages": [{"id": "dispatch-after-validation"}]})
+
+    config = settings(live_configured=True, live_url="https://tms.invalid", live_key="synthetic-live-tms", initial_template="ndr_initial",
+                      whatsapp_version="v26.0", whatsapp_phone_id="123456")
+    service = service_for(config, httpx.MockTransport(transport), lambda: now)
+    cid = service.start(EVENT, "live", "pilot", destination="919000000002", approved=True)
+    service.toggle(True)
+    service.process_due()
+    service.process_due()
+    assert calls == ["GET", "GET", "GET"]
+    assert service.detail(cid)["messages"][0]["status"] == "queued"
+    available = True
+    now += 60
+    service.process_due()
+    assert calls[-2:] == ["GET", "POST"]
+    assert service.detail(cid)["messages"][0]["status"] == "sent"
 
 
 @pytest.mark.parametrize("initial_failure", ["forbidden", "applied_unreachable", "unapplied_unreachable"])
@@ -364,6 +427,53 @@ def test_metric_denominators_are_unique_and_live_only():
     assert result["cost_per_rescue_inr"] == 7.25
 
 
+def test_live_cohort_costs_and_completed_returns_stay_separate():
+    first = service_for(settings())
+    first_id = first.start(EVENT, "live", "pilot", destination="919000000003", approved=True)
+    later = Service(replace(first.settings, pilot_cohort="batch-2", pilot_brand="Synthetic"), store=first.store, clock=lambda: START)
+    same_ndr = later.start(EVENT, "live", "batch-2", destination="919000000003", approved=True)
+    assert same_ndr == first_id
+    second_id = later.start({**EVENT, "awb": "TEST0002", "ndr_id": "NDR0002"}, "live", "batch-2",
+                            destination="919000000004", approved=True)
+    with first.store.session.begin() as session:
+        shipment = session.get(Conversation, first_id)
+        shipment.contacted_at = START
+        session.get(Conversation, second_id).contacted_at = START
+        first.write_intent(session, shipment, "rto", {"reason": "customer_refused"})
+        session.flush()
+        session.scalar(select(WriteIntent).filter_by(conversation_id=first_id)).status = "applied"
+    first.shipment_outcome(first_id, "rto_completed", False, "synthetic-carrier-event")
+    first.set_cost(1000)
+    later.set_cost(2500)
+    with first.store.session() as session:
+        first_report = live_metrics(session, "pilot")
+        second_report = live_metrics(session, "batch-2")
+        empty_report = live_metrics(session, "batch-3")
+    assert (first_report["contacted"], first_report["rto_completed"], first_report["pilot_cost_paise"]) == (1, 1, 1000)
+    assert (second_report["contacted"], second_report["rto_completed"], second_report["pilot_cost_paise"]) == (1, 0, 2500)
+    assert empty_report["rto_rate"] is None and empty_report["pilot_cost_paise"] is None
+
+
+def test_integrations_reports_a_stale_worker_and_due_work():
+    now = START
+    config = settings()
+    service = service_for(config, clock=lambda: now)
+    service.start(EVENT, "sandbox", "sandbox")
+    headers = {"Authorization": "Bearer test-operator"}
+    with TestClient(create_app(config, service)) as api:
+        assert not api.get("/api/ops/integrations", headers=headers).json()["worker"]["healthy"]
+        service.record_worker_heartbeat()
+        assert api.get("/api/ops/integrations", headers=headers).json()["worker"]["healthy"]
+        now += config.reminder_minutes * 60
+        status = api.get("/api/ops/integrations", headers=headers).json()["worker"]
+        assert status == {"healthy": False, "last_success_at": START, "due_jobs": 1}
+        service.process_due()
+        service.record_worker_heartbeat()
+        assert api.get("/api/ops/integrations", headers=headers).json()["worker"] == {
+            "healthy": True, "last_success_at": now, "due_jobs": 0,
+        }
+
+
 def test_tms_budget_retry_after_and_stable_key():
     calls = []
     sleeps = []
@@ -420,3 +530,47 @@ def test_eval_optional_bearer_and_redacted_validation():
         response = api.post(path, json={"text": "tomorrow morning"}, headers=auth)
         assert response.status_code == 200
         assert "2026-12-22" in response.json()["messages"][0]["text"]
+
+
+def test_hosted_evaluator_only_exposes_health_and_evaluation():
+    config = settings(eval_mode=True, sandbox_enabled=True)
+    with TestClient(create_app(config, service_for(config), evaluator_only=True)) as api:
+        assert api.get("/health").json() == {"status": "ok"}
+        assert api.post("/api/eval/conversations", json={}).status_code == 422
+        assert api.post(f"/api/eval/conversations/{uuid4()}/messages", json={}).status_code == 422
+        assert api.get("/api/ops/messaging").status_code == 404
+        assert api.get("/api/chat").status_code == 404
+        assert api.get("/api/whatsapp/webhook").status_code == 404
+
+
+def test_named_operators_have_separate_leases_and_lead_permissions():
+    accounts = {
+        "dispatch-a": {"token": "synthetic-operator-a-for-tests", "role": "operator"},
+        "desk-lead": {"token": "synthetic-operator-b-for-tests", "role": "lead"},
+    }
+    config = settings(ops_accounts=accounts, sandbox_enabled=True)
+    service = service_for(config)
+    cid = service.start(EVENT, "sandbox", "sandbox")
+    alice = {"Authorization": f"Bearer {accounts['dispatch-a']['token']}"}
+    lead = {"Authorization": f"Bearer {accounts['desk-lead']['token']}"}
+    path = f"/api/ops/conversations/{cid}"
+    with TestClient(create_app(config, service)) as api:
+        assert api.get("/api/ops/messaging", headers={"Authorization": "Bearer test-operator"}).status_code == 401
+        gate = api.get("/api/ops/messaging", headers=alice).json()
+        assert gate["actor"] == "dispatch-a" and not gate["can_manage_live"]
+        approval = {"awb": EVENT["awb"], "destination": "919000000003", "opted_in": True, "approval_reference": "  "}
+        assert api.post("/api/ops/live", json=approval, headers=lead).status_code == 422
+        assert api.put("/api/ops/messaging", json={"enabled": False}, headers=alice).status_code == 200
+        assert api.put("/api/ops/messaging", json={"enabled": True}, headers=alice).status_code == 403
+        assert api.put("/api/ops/pilot-cost", json={"paise": 500}, headers=alice).status_code == 403
+        assert api.put("/api/ops/pilot-cost", json={"paise": 500}, headers=lead).status_code == 200
+        assert api.post(f"{path}/take", headers=alice).json()["owner"] == "dispatch-a"
+        assert api.post(f"{path}/release", headers=lead).status_code == 409
+        assert api.post(f"{path}/message", json={"text": "I can help"}, headers=lead).status_code == 409
+        assert api.post(f"{path}/message", json={"text": "I can help"}, headers=alice).status_code == 200
+        assert api.post(f"{path}/release", headers=alice).status_code == 200
+
+    with service.store.session() as session:
+        actors = {event.kind: event.data["actor"] for event in session.scalars(select(Event)) if "actor" in event.data}
+        assert actors["pilot_cost_recorded"] == "desk-lead"
+        assert actors["live_messaging_changed"] == actors["operator_message"] == "dispatch-a"

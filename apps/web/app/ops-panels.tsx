@@ -42,14 +42,15 @@ export function Intake({ access, gate, busy, run, open }: {
         <label>Preferred language<select name="language"><option value="">From shipment</option>{Object.entries(languages).map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select></label>
         <label className="check"><input required type="checkbox" name="opt_in" /> Customer opted in to delivery updates</label>
         {!gate?.configured && <p className="muted">Configure the live sender and TMS in Integrations.</p>}
-        <button className="primary" disabled={busy || !gate?.configured}>Queue live shipment</button>
+        {gate?.can_manage_live === false && <p className="muted">A pilot lead must approve outreach.</p>}
+        <button className="primary" disabled={busy || !gate?.configured || gate.can_manage_live === false}>Queue live shipment</button>
       </form>
     </section>
   </div>;
 }
 
-export function Reporting({ access, metrics, busy, run, refresh }: {
-  access: string; metrics: Metrics; busy: boolean; run: Run; refresh: () => Promise<void>;
+export function Reporting({ access, metrics, busy, canRecordCost, run, refresh }: {
+  access: string; metrics: Metrics; busy: boolean; canRecordCost: boolean; run: Run; refresh: () => Promise<void>;
 }) {
   const measures = [
     ["Contacted", metrics.contacted, "Distinct shipments reached"],
@@ -57,6 +58,7 @@ export function Reporting({ access, metrics, busy, run, refresh }: {
     ["Rescue rate", percent(metrics.rescue_rate), (metrics.rescued ?? 0) + " verified rescues"],
     ["Median time to resolve", metrics.median_resolution_seconds == null ? null : Math.round(metrics.median_resolution_seconds / 60) + " min", "Failed attempt to verified outcome"],
     ["RTO rate", percent(metrics.rto_rate), (metrics.rto_confirmed ?? 0) + " returns confirmed"],
+    ["Completed returns", metrics.rto_completed, "Carrier-confirmed returns to origin"],
     ["Reattempt success", percent(metrics.reattempt_success), (metrics.successful_reattempts ?? 0) + " delivered of " + (metrics.confirmed_reattempts ?? 0) + " confirmed"],
     ["Cost per rescue", metrics.cost_per_rescue_inr == null ? null : currency.format(metrics.cost_per_rescue_inr), "Pilot cost per verified rescue"],
     ["Takeover rate", percent(metrics.takeover_rate), (metrics.responded ?? 0) + " shipments responded to outreach"],
@@ -67,7 +69,7 @@ export function Reporting({ access, metrics, busy, run, refresh }: {
     <section className="panel form-panel cost-panel">
       <span className="panel-icon purple"><ChartLineUpIcon size={22} weight="duotone" /></span>
       <h2>Pilot operating cost</h2><p>{metrics.pilot_cost_paise == null ? "No operating cost recorded." : "Total recorded " + currency.format(metrics.pilot_cost_paise / 100)}</p>
-      <form className="form" onSubmit={event => {
+      {canRecordCost && <form className="form" onSubmit={event => {
         event.preventDefault();
         const data = new FormData(event.currentTarget);
         run(async () => {
@@ -77,7 +79,7 @@ export function Reporting({ access, metrics, busy, run, refresh }: {
       }}>
         <label>Total pilot cost (INR)<input name="cost" type="number" min="0" max="1000000000" step="0.01" required /></label>
         <button className="primary" disabled={busy}>Update cost</button>
-      </form>
+      </form>}
     </section>
   </>;
 }
@@ -94,6 +96,10 @@ export function Integrations({ access, data, busy, run, refresh, openIntake }: {
   }
   return <div className="integration-view">
     <div className="integration-toolbar"><span><PlugIcon size={16} /> {Number(data.web.enabled) + Number(data.tms.configured) + Number(data.whatsapp.configured)} of 3 configured</span><button className="secondary" disabled={busy} onClick={() => run(refresh)}><ArrowClockwiseIcon size={16} />Refresh status</button></div>
+    {data.worker && <p role="status" className="muted">
+      {data.worker.healthy ? "Background worker active." : "Background worker has not checked in. Queued work may be delayed."}
+      {data.worker.due_jobs > 0 && " Jobs due: " + data.worker.due_jobs + "."}
+    </p>}
     <div className="integration-grid">
       <section className="panel form-panel integration-card">
         <div className="integration-head"><span className="panel-icon purple"><ChatCircleTextIcon size={24} weight="duotone" /></span><Badge tone={data.web.enabled ? "green" : "neutral"}>{data.web.enabled ? "Enabled" : "Disabled"}</Badge></div>
@@ -191,7 +197,7 @@ export function Inspector({ detail, access, busy, run, refresh, notify, webEnabl
               notify("Delivery outcome recorded."); await refresh();
             });
           }}>
-            <label>Outcome<select name="outcome" aria-label="Delivery outcome"><option value="reattempt_delivered">Reattempt delivered</option><option value="delivered">Delivered</option><option value="delivery_failed">Delivery failed</option></select></label>
+            <label>Outcome<select name="outcome" aria-label="Delivery outcome"><option value="reattempt_delivered">Reattempt delivered</option><option value="delivered">Delivered</option><option value="delivery_failed">Delivery failed</option><option value="rto_completed">Return completed</option></select></label>
             <label>Evidence reference<input name="reference" required maxLength={128} /></label>
             <label className="check"><input type="checkbox" name="rescued" />Successfully rescued</label>
             <button className="secondary" disabled={busy}>Record outcome</button>

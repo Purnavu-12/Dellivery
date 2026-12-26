@@ -4,6 +4,8 @@ Dellivery helps the operations desk rescue cash-on-delivery shipments after a fa
 
 ![Dellivery operations console with synthetic pilot data](docs/operations-console.png)
 
+[Judge workspace and sandbox walkthrough](https://dellivery-judge.vercel.app/evaluate) · [Hosted evaluator health](https://dellivery-evaluator.vercel.app/health) · [Evaluator API contract](docs/api.md#evaluation-contract)
+
 ## Local setup
 
 Install Docker with Compose. Copy `.env.example` to `.env` and set `FIELD_ENCRYPTION_KEY` and a strong `OPS_TOKEN`. With Python 3.12 and uv, generate the encryption key locally using `uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Save the value directly in the ignored environment file.
