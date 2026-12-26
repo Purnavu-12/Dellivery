@@ -28,6 +28,8 @@ npm run test:e2e --prefix apps/web
 
 The replay uses a fixed IST clock and isolated synthetic shipments. It prints aggregate results by language, NDR reason, and action. Bring the pilot pack separately. The replay does not send WhatsApp messages, call the live TMS, or print customer turns.
 
+The local Playwright suite starts Next.js, FastAPI, and a synthetic TMS with a temporary SQLite database. It checks both evaluator routes and the browser chat flow through confirmation, reconciliation, and the operations timeline. It needs no provider credentials. Setting `DELLIVERY_E2E_BASE_URL` runs only the mocked browser checks against that preview.
+
 With `RUN_TMS_CONTRACT=true`, the contract test provisions an isolated synthetic tenant in the TMS sandbox, repeats one write with the same key, and checks the shipment timeline. For the dispatch concurrency test, set `DELLIVERY_TEST_POSTGRES_URL` to a fresh isolated PostgreSQL database. [Evaluation results](docs/evaluation.md)
 
 ## Demonstrate and operate

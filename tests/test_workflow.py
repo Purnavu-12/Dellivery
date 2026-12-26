@@ -310,5 +310,33 @@ def test_api_disabled_and_auth_does_not_leak_inputs():
     with TestClient(create_app(config, service_for(config))) as api:
         assert api.get("/api/ops/messaging").status_code == 401
         assert api.post("/api/eval/conversations", json={"awb": "TEST0001", "tms_api_key": "secret"}).status_code == 404
+        assert api.post(f"/api/eval/conversations/{uuid4()}/messages", json={"text": "YES"}).status_code == 404
         response = api.put("/api/ops/messaging", headers={"Authorization": "Bearer test-operator"}, json={"enabled": False})
         assert response.status_code == 200 and response.json() == {"enabled": False}
+
+
+def test_eval_optional_bearer_and_redacted_validation():
+    def transport(request):
+        assert request.url.path == "/v1/ndr"
+        assert request.headers["Authorization"] == "Bearer synthetic-tms"
+        return httpx.Response(200, json={"data": [EVENT], "next_page": None})
+
+    config = settings(eval_mode=True, eval_token="test-evaluator")
+    service = service_for(config, httpx.MockTransport(transport))
+    with TestClient(create_app(config, service)) as api:
+        auth = {"Authorization": "Bearer test-evaluator"}
+        start = "/api/eval/conversations"
+        body = {"awb": EVENT["awb"], "tms_api_key": "synthetic-tms"}
+        assert api.post(start, json=body).status_code == 401
+        assert api.post(start, json=body, headers={"Authorization": "Bearer test-operator"}).status_code == 401
+
+        invalid = api.post(start, json={**body, "extra": "private-input"}, headers=auth)
+        assert invalid.status_code == 422
+        assert invalid.json() == {"detail": "invalid_request"}
+        created = api.post(start, json=body, headers=auth)
+        assert created.status_code == 200
+        path = f"{start}/{created.json()['conversation_id']}/messages"
+        assert api.post(path, json={"text": "tomorrow morning"}).status_code == 401
+        response = api.post(path, json={"text": "tomorrow morning"}, headers=auth)
+        assert response.status_code == 200
+        assert "2026-12-22" in response.json()["messages"][0]["text"]
