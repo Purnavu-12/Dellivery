@@ -212,6 +212,9 @@ class TMS:
                 if exc.code in {"rate_budget", "upstream_rate_limit", "circuit_open", "budget_unavailable"}:
                     return "deferred", {}
                 return "failed", {"code": exc.code}
+        return self.reconcile(awb, action, payload, key)
+
+    def reconcile(self, awb, action, payload, key):
         try:
             after = self.shipment(awb)
         except UpstreamError:

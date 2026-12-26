@@ -3,11 +3,15 @@ from datetime import datetime, timedelta
 from secrets import token_urlsafe
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from . import policy as p
 from .db import ChatLink, Control, Conversation, Event, Job, Message, Store, Suppression, WriteIntent, audit, timestamp
 from .integrations import Budget, TMS, UpstreamError, WhatsApp, operation_key, payment_link
+
+
+OPT_OUT_RETRY_STATUSES = ("failed", "uncertain")
+OPT_OUT_RETRY_SECONDS = 300
 
 
 class ServiceError(Exception):
@@ -424,27 +428,42 @@ class Service:
         now = self.clock()
         with self.store.session() as session:
             query = select(WriteIntent.key, WriteIntent.conversation_id).where(
-                WriteIntent.status == "pending", WriteIntent.due <= now,
+                WriteIntent.due <= now,
+                or_(WriteIntent.status == "pending", and_(
+                    WriteIntent.action == "opt_out", WriteIntent.status.in_(OPT_OUT_RETRY_STATUSES),
+                    Conversation.channel != "eval",
+                )),
             ).order_by(WriteIntent.due).limit(10)
+            query = query.join(Conversation, WriteIntent.conversation_id == Conversation.id)
             if cid:
                 query = query.where(WriteIntent.conversation_id == cid)
             else:
-                query = query.join(Conversation, WriteIntent.conversation_id == Conversation.id).where(Conversation.channel != "eval")
+                query = query.where(Conversation.channel != "eval")
             intents = list(session.execute(query))
         replies = []
         for key, conversation_id in intents:
             with self.store.lock, self.store.session.begin() as session:
                 c = self.use_conversation(session, conversation_id)
                 intent = get_locked(session, WriteIntent, key)
-                if intent.status != "pending":
+                recover_opt_out = intent.action == "opt_out" and c.channel != "eval"
+                retrying_opt_out = recover_opt_out and intent.status in OPT_OUT_RETRY_STATUSES
+                if intent.due > now or (intent.status != "pending" and not retrying_opt_out):
                     continue
                 if intent.action != "opt_out" and (c.state != "EXECUTING_WRITE" or session.get(Suppression, c.subject)):
                     intent.status = "cancelled"
                     continue
                 try:
-                    status, result = self.tms_for(c).write(c.awb, intent.action, intent.payload, key)
+                    tms = self.tms_for(c)
+                    if retrying_opt_out and intent.status == "uncertain":
+                        status, result = tms.reconcile(c.awb, intent.action, intent.payload, key)
+                        if status == "uncertain" and result.get("code") == "reconciliation_unproven":
+                            status, result = tms.write(c.awb, intent.action, intent.payload, key)
+                    else:
+                        status, result = tms.write(c.awb, intent.action, intent.payload, key)
                 except UpstreamError as exc:
                     status, result = "failed", {"code": exc.code}
+                if retrying_opt_out and intent.status == "uncertain" and status == "failed":
+                    status = "uncertain"
                 if status == "deferred" and c.channel != "eval" and (intent.action == "opt_out" or now - intent.created_at < 300):
                     intent.due = now + 60
                     audit(session, c.id, "write_deferred", now, action=intent.action)
@@ -453,6 +472,9 @@ class Service:
                     status = "failed"
                 intent.status, intent.result = status, result
                 audit(session, c.id, "write_finished", now, action=intent.action, status=status)
+                if recover_opt_out and status in OPT_OUT_RETRY_STATUSES:
+                    intent.due = now + OPT_OUT_RETRY_SECONDS
+                    audit(session, c.id, "opt_out_retry_scheduled", now, retry_at=intent.due)
                 if intent.action == "opt_out":
                     continue
                 if status not in {"applied", "reconciled"}:

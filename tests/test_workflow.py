@@ -3,17 +3,18 @@ from datetime import datetime
 from uuid import uuid4
 
 import httpx
+import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from dellivery.api import create_app
 from dellivery.config import Settings
-from dellivery.db import Conversation, Message, Suppression, WriteIntent
+from dellivery.db import Conversation, Event, Message, Suppression, WriteIntent
 from dellivery.integrations import Budget, TMS, operation_key
 from dellivery.metrics import live_metrics
 from dellivery.policy import IST, model_input, opt_out, valid_date
-from dellivery.service import Service
+from dellivery.service import OPT_OUT_RETRY_SECONDS, Service
 
 
 START = int(datetime(2026, 12, 21, 10, tzinfo=IST).timestamp())
@@ -226,6 +227,85 @@ def test_pause_blocks_dispatch_and_resume_requires_current_gate():
     with service.store.session() as session:
         assert session.get(Conversation, live).contacted_at is not None
         assert not session.get(Conversation, live).owner
+
+
+@pytest.mark.parametrize("initial_failure", ["forbidden", "applied_unreachable", "unapplied_unreachable"])
+def test_stop_sync_recovers_after_worker_restart(tmp_path, initial_failure):
+    config = replace(
+        settings(live_configured=True, live_key="synthetic-stop-tms", live_url="https://tms.invalid"),
+        database_url=f"sqlite:///{(tmp_path / 'stop.db').as_posix()}",
+    )
+    now = START
+    available = False
+    applied = False
+    calls = []
+
+    def transport(request):
+        nonlocal applied
+        calls.append((request.method, request.headers.get("Idempotency-Key")))
+        if request.method == "GET":
+            assert request.url.path == f"/v1/shipments/{EVENT['awb']}"
+            return httpx.Response(200, json={"opted_out": applied}) if available else httpx.Response(503)
+        assert request.url.path == f"/v1/shipments/{EVENT['awb']}/opt-out"
+        if available:
+            applied = True
+            return httpx.Response(200, json={"opted_out": True})
+        if initial_failure == "forbidden":
+            return httpx.Response(403)
+        applied = initial_failure == "applied_unreachable"
+        raise httpx.ReadTimeout("synthetic response loss", request=request)
+
+    service = service_for(config, httpx.MockTransport(transport), lambda: now)
+    destination = "919000000011"
+    cid = service.start(EVENT, "live", "pilot", destination=destination, approved=True)
+    service.live_inbound(destination, "stop-first", "STOP")
+    service.execute_writes()
+    with service.store.session() as session:
+        intent = session.scalar(select(WriteIntent).where(WriteIntent.conversation_id == cid))
+        key = intent.key
+        assert intent.status == ("failed" if initial_failure == "forbidden" else "uncertain")
+        assert intent.due == START + OPT_OUT_RETRY_SECONDS
+        assert session.get(Suppression, session.get(Conversation, cid).subject) is not None
+        assert session.scalar(select(Event).filter_by(conversation_id=cid, kind="opt_out_retry_scheduled")).data == {
+            "retry_at": START + OPT_OUT_RETRY_SECONDS,
+        }
+
+    worker = service_for(config, httpx.MockTransport(transport), lambda: now)
+    worker.toggle(True)
+    worker.live_inbound(destination, "stop-again", "STOP")
+    now += OPT_OUT_RETRY_SECONDS - 1
+    initial_calls = len(calls)
+    worker.execute_writes()
+    worker.process_due()
+    assert len(calls) == initial_calls
+
+    now += 1
+    if initial_failure == "applied_unreachable":
+        worker.execute_writes()
+        assert calls[initial_calls:] and all(method == "GET" for method, _ in calls[initial_calls:])
+        with worker.store.session() as session:
+            assert session.get(WriteIntent, key).status == "uncertain"
+            assert session.get(WriteIntent, key).due == now + OPT_OUT_RETRY_SECONDS
+        now += OPT_OUT_RETRY_SECONDS
+        initial_calls = len(calls)
+    available = True
+    worker.execute_writes()
+    recovered_calls = calls[initial_calls:]
+    if initial_failure == "applied_unreachable":
+        assert recovered_calls == [("GET", None)]
+    elif initial_failure == "unapplied_unreachable":
+        assert recovered_calls == [("GET", None), ("POST", key)]
+    else:
+        assert recovered_calls == [("POST", key)]
+
+    worker.execute_writes()
+    worker.process_due()
+    assert calls[initial_calls:] == recovered_calls
+    assert {request_key for method, request_key in calls if method == "POST"} == {key}
+    with worker.store.session() as session:
+        assert session.get(WriteIntent, key).status == ("reconciled" if initial_failure == "applied_unreachable" else "applied")
+        assert session.get(Conversation, cid).state == "OPTED_OUT"
+        assert session.get(Suppression, session.get(Conversation, cid).subject) is not None
 
 
 def test_no_reply_reminder_and_webhook_poll_dedup():
