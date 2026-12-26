@@ -160,6 +160,13 @@ def serialize_eval(service, cid):
                 connection.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": lock_id})
 
 
+def evaluator_turn(service, cid, message):
+    with serialize_eval(service, cid):
+        replies = service.inbound(cid, message, "eval")
+        replies.extend(service.execute_writes(cid))
+        return {"messages": service.replies(cid, replies)}
+
+
 def create_app(settings=None, service=None, *, evaluator_only=False):
     config = settings or Settings()
     config.validate()
@@ -227,11 +234,7 @@ def create_app(settings=None, service=None, *, evaluator_only=False):
 
         @app.post("/api/eval/conversations/{id}/messages", dependencies=[Depends(evaluator)])
         def eval_message(id: str, body: MessageInput):
-            cid = id
-            with serialize_eval(service, cid):
-                replies = service.inbound(cid, body.text, "eval")
-                replies.extend(service.execute_writes(cid))
-                return {"messages": service.replies(cid, replies)}
+            return evaluator_turn(service, id, body.text)
 
     if evaluator_only:
         return app

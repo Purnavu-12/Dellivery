@@ -15,6 +15,8 @@
 .judge-start details { color: var(--muted-strong); }
 .judge-start details label { margin-top: 12px; }
 .judge-start summary { width: fit-content; cursor: pointer; }
+.judge-demo-entry { display: grid; justify-items: start; gap: 7px; padding-top: 14px; border-top: 1px solid var(--line-soft); color: var(--muted-strong); }
+.judge-demo-label { margin-top: 4px; color: var(--violet); font-size: 12px; }
 .judge-thread { display: grid; gap: 12px; max-height: 380px; overflow-y: auto; list-style: none; padding: 20px; }
 .judge-thread li { padding: 11px 14px; border: 1px solid var(--line); border-radius: 8px; max-width: 95%; width: fit-content; overflow-wrap: anywhere; }
 .judge-thread li[data-speaker="Customer"] { margin-left: auto; background: var(--violet-surface); }

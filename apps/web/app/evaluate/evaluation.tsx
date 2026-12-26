@@ -7,20 +7,21 @@ import { api, Brand, errorText } from "../chat-ui";
 type Reply = { text: string };
 type Turn = Reply & { role: "Dellivery" | "Customer" };
 const conversationsPath = "eval/conversations";
+const demoPath = "demo-eval/conversations";
+type Session = { id: string; path: string; token: string };
 
 function assistantTurns(messages: Reply[]): Turn[] {
   return messages.map(({ text }) => ({ text, role: "Dellivery" }));
 }
 
-export function Evaluation() {
-  const [conversation, setConversation] = useState("");
-  const [token, setToken] = useState("");
+export function Evaluation({ demoEnabled }: { demoEnabled: boolean }) {
+  const [session, setSession] = useState<Session | null>(null);
   const [draft, setDraft] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  async function start(event: FormEvent<HTMLFormElement>) {
+  function start(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
     const data = new FormData(event.currentTarget);
@@ -28,15 +29,17 @@ export function Evaluation() {
     const awb = String(data.get("awb") ?? "").trim();
     const tmsKey = String(data.get("tms_api_key") ?? "").trim();
     if (!awb || !tmsKey) return;
+    void openConversation(conversationsPath, evaluatorToken, { awb, tms_api_key: tmsKey });
+  }
+
+  async function openConversation(path: string, token: string, body: Record<string, string>) {
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
-      const result = await api<{ conversation_id: string; messages: Reply[] }>(evaluatorToken, conversationsPath, "POST", {
-        awb, tms_api_key: tmsKey,
-      });
-      setToken(evaluatorToken);
+      const result = await api<{ conversation_id: string; messages: Reply[] }>(token, path, "POST", body);
       setTurns(assistantTurns(result.messages));
-      setConversation(result.conversation_id);
+      setSession({ id: result.conversation_id, path, token });
     } catch (problem) {
       setError(errorText(problem));
     } finally {
@@ -47,11 +50,11 @@ export function Evaluation() {
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || busy) return;
+    if (!session || !text || busy) return;
     setBusy(true);
     setError("");
     try {
-      const result = await api<{ messages: Reply[] }>(token, `${conversationsPath}/${encodeURIComponent(conversation)}/messages`, "POST", { text });
+      const result = await api<{ messages: Reply[] }>(session.token, `${session.path}/${encodeURIComponent(session.id)}/messages`, "POST", { text });
       setTurns(current => [...current, { role: "Customer", text }, ...assistantTurns(result.messages)]);
       setDraft("");
     } catch (problem) {
@@ -62,8 +65,7 @@ export function Evaluation() {
   }
 
   function reset() {
-    setConversation("");
-    setToken("");
+    setSession(null);
     setDraft("");
     setTurns([]);
     setError("");
@@ -79,11 +81,12 @@ export function Evaluation() {
     <div className="judge-layout">
       <section className="judge-console" aria-labelledby="judge-console-title">
         <div className="judge-console-header">
-          <h2 id="judge-console-title">{conversation ? "Conversation" : "Start a conversation"}</h2>
-          {conversation && <button className="secondary" disabled={busy} onClick={reset}>New conversation</button>}
+          <div><h2 id="judge-console-title">{session ? "Conversation" : "Start a conversation"}</h2>
+            {session?.path === demoPath && <p className="judge-demo-label">Demo · Synthetic shipment</p>}</div>
+          {session && <button className="secondary" disabled={busy} onClick={reset}>New conversation</button>}
         </div>
         {error && <p className="alert error" role="alert">{error}</p>}
-        {conversation ? <>
+        {session ? <>
           <ol className="judge-thread" role="log" aria-label="Evaluator conversation" aria-live="polite">
             {turns.map(({ role, text }, index) => <li key={index} data-speaker={role}><small>{role}</small><p>{text}</p></li>)}
           </ol>
@@ -99,6 +102,10 @@ export function Evaluation() {
             <label>Evaluator bearer token<input name="evaluator_token" type="password" autoComplete="off" /></label>
           </details>
           <button className="primary" disabled={busy}>{busy ? "Opening shipment…" : "Open shipment"} <ArrowRightIcon size={16} /></button>
+          {demoEnabled && <div className="judge-demo-entry">
+            <button type="button" className="secondary" disabled={busy} onClick={() => void openConversation(demoPath, "", {})}>Try keyless demo</button>
+            <p>Synthetic shipment. Delivery dates use the current date in India Standard Time.</p>
+          </div>}
         </form>}
       </section>
       <section className="judge-walkthrough" aria-labelledby="judge-demo-title">

@@ -9,5 +9,6 @@ export const metadata: Metadata = {
 };
 
 export default function EvaluatePage() {
-  return <Evaluation />;
+  const demoEnabled = process.env.NODE_ENV === "development" && process.env.DELLIVERY_EVAL_DEMO === "true";
+  return <Evaluation demoEnabled={demoEnabled} />;
 }

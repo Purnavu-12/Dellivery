@@ -2,6 +2,7 @@ import type { NextConfig } from "next";
 
 const backend = process.env.API_ORIGIN ?? "http://127.0.0.1:8000";
 const isEvaluator = process.env.DELLIVERY_WEB_MODE === "evaluator";
+const demoEnabled = process.env.NODE_ENV === "development" && process.env.DELLIVERY_EVAL_DEMO === "true";
 
 const config: NextConfig = {
   poweredByHeader: false,
@@ -14,7 +15,10 @@ const config: NextConfig = {
   },
   async rewrites() {
     const path = isEvaluator ? "/api/eval/:path*" : "/api/:path*";
-    return [{ source: path, destination: backend + path }];
+    return [
+      ...(demoEnabled ? [{ source: "/api/demo-eval/:path*", destination: "http://127.0.0.1:8001/api/demo-eval/:path*" }] : []),
+      { source: path, destination: backend + path },
+    ];
   },
   async headers() {
     return [{

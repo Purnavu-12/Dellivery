@@ -12,6 +12,21 @@ Install Docker with Compose. Copy `.env.example` to `.env` and set `FIELD_ENCRYP
 
 Run `docker compose up --build` and open `http://localhost:3000`. Sign in with the operations token. See the [deployment guide](docs/deployment.md) for environment settings and a local setup without Docker.
 
+### Keyless evaluator demo
+
+After `uv sync --locked` and `npm ci --prefix apps/web`, run each command in its own PowerShell window from the repository root.
+
+```powershell
+uv run --frozen --no-env-file python -m dellivery.demo
+```
+
+```powershell
+$env:DELLIVERY_EVAL_DEMO = 'true'
+npm run dev --prefix apps/web -- --hostname 127.0.0.1
+```
+
+Open [the local evaluator](http://127.0.0.1:3000/evaluate) and select **Try keyless demo**. Request `tomorrow morning`, or request `Monday morning` if today is Saturday in India. Confirm the proposal with `YES`. The demo uses the current date in India Standard Time and the same delivery rules as the evaluator, including no Sunday deliveries. Shipment data and TMS writes are simulated and kept in memory. The regular **Open shipment** form uses the existing key-required evaluator.
+
 ## Architecture
 
 FastAPI owns the workflow and API. PostgreSQL stores shipment conversations, encrypted sensitive fields, opt-outs, jobs, write intents, and audit events. A worker sends outbound messages and applies confirmed TMS operations. Redis coordinates the upstream request budget. The Next.js console exposes intake, takeover, timelines, delivery outcomes, metrics, and live messaging controls. [Architecture](docs/architecture.md) · [API](docs/api.md)
